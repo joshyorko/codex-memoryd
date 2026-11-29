@@ -177,14 +177,16 @@ A loopback proxy supplies the historical indexes without modifying the
 tagged Dockerfile or disabling APT signature and expiry checks. The
 publication operation does not use this proxy.
 
-The `recover-v012-publish` operation repeats the proof and then waits at
+The `recover-v012-publish` operation checks the immutable release and waits at
 `memoryd-oci-recovery`. Before dispatch, configure that environment for
 `master` with Josh as its sole required reviewer. Allow self-review for this recovery
 and disable administrator bypass. Josh dispatches and explicitly approves
 the publish job after checking both proof receipts. The workflow verifies
 both owner identities and the environment settings.
 
-The approved job copies only proven OCI archives without rebuilding them.
+The approved job fetches the exact archives from successful proof run
+46278841372, attempt 1. It verifies the artifact ZIP digests and the original
+platform manifests again before uploading either image.
 It refuses an existing version index, and the publisher's concurrency group
 serializes its writes. GHCR has no atomic create-if-absent operation for tags.
 Keep other writers to this version tag stopped throughout the run. The job

@@ -118,7 +118,10 @@ class WorkflowSafetyTests(unittest.TestCase):
             self.assertNotIn(": write", jobs[name])
             self.assertNotIn("docker/login-action", jobs[name])
         publish = jobs["recover-publish"]
-        self.assertIn("needs: [recover-source, recover-proof]", publish)
+        self.assertIn("needs: recover-source", publish)
+        self.assertIn("if: inputs.operation == 'recover-v012-proof'", jobs["recover-proof"])
+        self.assertLess(publish.index("fetch-proofs"), publish.index("docker/login-action"))
+        self.assertLess(publish.index("fetch-proofs"), publish.index("recover-v012-oci.sh publish"))
         self.assertIn("environment: memoryd-oci-recovery", publish)
         self.assertIn("inputs.operation == 'recover-v012-publish'", publish)
         self.assertNotIn("contents: write", publish)
@@ -396,6 +399,7 @@ class OciRecoveryTests(unittest.TestCase):
         }))
         self.env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}",
                         GITHUB_REPOSITORY="joshyorko/codex-memoryd",
+                        GITHUB_ACTOR="joshyorko", GITHUB_TRIGGERING_ACTOR="joshyorko",
                         GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/master",
                         RELEASE_TAG="v0.1.2", APPROVED_COMMIT=self.source, EVENTS=str(self.events),
                         BUILT_DIGEST=self.amd, REGISTRY="missing", RECOVERY_OPERATION="recover-v012-proof")
@@ -454,7 +458,7 @@ esac
         self.env["PROTECTION_FIXTURE"] = json.dumps({
             "can_admins_bypass": False,
             "deployment_branch_policy": {"custom_branch_policies": True, "protected_branches": False},
-            "protection_rules": [{"type": "required_reviewers", "prevent_self_review": True,
+            "protection_rules": [{"type": "required_reviewers", "prevent_self_review": False,
                                   "reviewers": [{"type": "User", "reviewer": {"login": "joshyorko"}}]}],
         })
         self.env["POLICY_FIXTURE"] = json.dumps([{"branch_policies": [{"name": "master", "type": "branch"}]}])
@@ -489,6 +493,8 @@ esac
     def test_unapproved_environment_ref_and_proof_only_cannot_publish(self):
         for overrides in ({}, {"RECOVERY_OPERATION": "recover-v012-publish", "PROTECTION_FIXTURE": "{}"},
                           {"RECOVERY_OPERATION": "recover-v012-publish", "GITHUB_REF": "refs/heads/review"},
+                          {"RECOVERY_OPERATION": "recover-v012-publish", "GITHUB_ACTOR": "other"},
+                          {"RECOVERY_OPERATION": "recover-v012-publish", "GITHUB_TRIGGERING_ACTOR": "other"},
                           {"RECOVERY_OPERATION": "recover-v012-publish", "POLICY_FIXTURE": "[]"},
                           {"RECOVERY_OPERATION": "recover-v012-publish", "RELEASE_TAG": "v0.1.3"}):
             with self.subTest(overrides=overrides):
