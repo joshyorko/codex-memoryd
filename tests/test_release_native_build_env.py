@@ -27,6 +27,23 @@ class NativeBuildEnvironmentTests(unittest.TestCase):
                 f"--remap-path-prefix={cargo}=/usr/src/cargo",
             ])
 
+    def test_classic_linker_is_only_selected_for_apple_arm64(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for target in ("aarch64-apple-darwin", "x86_64-apple-darwin",
+                           "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"):
+                with self.subTest(target=target):
+                    result = subprocess.run(
+                        ["bash", "-c", 'source "$1" "$2" && printf "%s" "$CARGO_ENCODED_RUSTFLAGS"',
+                         "bash", str(SCRIPT), target],
+                        cwd=tmp, env={**os.environ, "CARGO_HOME": tmp},
+                        capture_output=True, check=True,
+                    )
+                    linker_flags = [flag for flag in result.stdout.decode().split("\x1f")
+                                    if flag.startswith("-Clink-arg=")]
+                    expected = (["-Clink-arg=-Wl,-ld_classic"]
+                                if target == "aarch64-apple-darwin" else [])
+                    self.assertEqual(linker_flags, expected)
+
     def test_ambiguous_cargo_home_fails_before_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             for cargo in ("relative/path", "/tmp/a=b", "/tmp/a\x1fb"):

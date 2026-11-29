@@ -347,7 +347,7 @@ pub fn is_generic_preference(record_type: RecordType, sensitivity: Sensitivity) 
 // ---------------------------------------------------------------------------
 
 /// Result of classifying a candidate memory chunk.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Classification {
     pub record_type: RecordType,
     pub scope: Scope,

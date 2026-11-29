@@ -345,6 +345,25 @@ pub struct DreamParams<'a> {
 }
 
 pub fn run(store: &Store, params: &DreamParams) -> Result<(DreamResponse, bool)> {
+    run_in_scope(store, params, false)
+}
+
+pub(crate) fn run_review_preview(
+    store: &Store,
+    params: &DreamParams,
+) -> Result<(DreamResponse, bool)> {
+    debug_assert_eq!(params.mode, "preview");
+    run_in_scope(store, params, true)
+}
+
+fn run_in_scope(
+    store: &Store,
+    params: &DreamParams,
+    exact_repo: bool,
+) -> Result<(DreamResponse, bool)> {
+    if params.mode == "apply" {
+        store.require_unsigned_dream_allowed()?;
+    }
     check_deadline(params)?;
     let mut scheduler_cursor = params.recency_cutoff.and_then(parse_scheduler_cursor);
     if let Some(cursor) = scheduler_cursor.as_mut() {
@@ -418,10 +437,7 @@ pub fn run(store: &Store, params: &DreamParams) -> Result<(DreamResponse, bool)>
             params.include_archived_sources,
             active_memory_mutation_scan,
         )?,
-        None => match params.source_window_end {
-            Some(end) => store.query_records_until(&query, end)?,
-            None => store.query_records(&query)?,
-        },
+        None => store.query_records_with_end(&query, params.source_window_end, exact_repo)?,
     };
     check_deadline(params)?;
     let imported_limit = params.max_records.saturating_sub(records.len());
@@ -433,6 +449,7 @@ pub fn run(store: &Store, params: &DreamParams) -> Result<(DreamResponse, bool)>
             source_window_start,
             cursor_end,
             scheduler_cursor.as_ref(),
+            exact_repo,
         )?);
     }
     check_deadline(params)?;
@@ -500,6 +517,7 @@ pub fn run(store: &Store, params: &DreamParams) -> Result<(DreamResponse, bool)>
         source_window_end,
         scheduler_cursor.as_ref(),
         &records,
+        exact_repo,
     )?;
     let mut candidates = Vec::new();
     let mut stale = Vec::new();
@@ -554,7 +572,11 @@ pub fn run(store: &Store, params: &DreamParams) -> Result<(DreamResponse, bool)>
                     false,
                     None,
                     historical_reason,
-                    vec![record.id.clone()],
+                    if exact_repo && is_synthetic_turn_record(record) {
+                        vec![]
+                    } else {
+                        vec![record.id.clone()]
+                    },
                 );
             }
         }
@@ -565,9 +587,11 @@ pub fn run(store: &Store, params: &DreamParams) -> Result<(DreamResponse, bool)>
     for newer in &candidate_records {
         check_deadline(params)?;
         let newer_state = state_for_record(newer);
+        let mut reviewed_targets = Vec::new();
         for older in &candidate_records {
             check_deadline(params)?;
             if newer.id == older.id
+                || (exact_repo && is_synthetic_turn_record(older))
                 || (!current_record_ids.contains(newer.id.as_str())
                     && !current_record_ids.contains(older.id.as_str()))
                 || !same_boundary(newer, older)
@@ -576,6 +600,10 @@ pub fn run(store: &Store, params: &DreamParams) -> Result<(DreamResponse, bool)>
                 continue;
             }
             if supersedes(newer, older, &newer_state) {
+                if exact_repo {
+                    reviewed_targets.push(older.id.clone());
+                    continue;
+                }
                 let reason = format!(
                     "newer {} evidence supersedes older {} state",
                     newer_state,
@@ -595,13 +623,28 @@ pub fn run(store: &Store, params: &DreamParams) -> Result<(DreamResponse, bool)>
                 );
             }
         }
+        if !reviewed_targets.is_empty() {
+            reviewed_targets.sort();
+            push_candidate(
+                &mut candidates,
+                &mut rejected,
+                newer,
+                "supersede",
+                &newer.content,
+                &newer_state,
+                is_drift_prone(&newer.content),
+                valid_until_for(newer),
+                Some("newer settled evidence supersedes older records".to_string()),
+                reviewed_targets,
+            );
+        }
     }
 
     let has_recency_lower_bound = scheduler_cursor
         .as_ref()
         .map(|cursor| cursor.lower_bound.is_some())
         .unwrap_or(params.recency_cutoff.is_some());
-    if !has_recency_lower_bound || params.include_archived_sources {
+    if exact_repo || !has_recency_lower_bound || params.include_archived_sources {
         push_threshold_candidates(params, &candidate_records, &mut candidates, &mut rejected)?;
     }
 
@@ -840,6 +883,18 @@ pub fn run(store: &Store, params: &DreamParams) -> Result<(DreamResponse, bool)>
     ))
 }
 
+pub(crate) fn synthetic_turn_id(turn_id: &str) -> String {
+    format!("dreamsrc_{}", ids::sha256_hex(turn_id.as_bytes()))
+}
+
+fn is_synthetic_turn_record(record: &MemoryRecord) -> bool {
+    record.id.starts_with("dreamsrc_")
+        && record
+            .source_ids
+            .iter()
+            .any(|id| record.id == synthetic_turn_id(id))
+}
+
 fn imported_chatgpt_candidate_records(
     store: &Store,
     params: &DreamParams,
@@ -847,6 +902,7 @@ fn imported_chatgpt_candidate_records(
     source_window_start: Option<&str>,
     source_window_end: Option<&str>,
     scheduler_cursor: Option<&DreamSchedulerCursor>,
+    exact_repo: bool,
 ) -> Result<Vec<MemoryRecord>> {
     let turns = match scheduler_cursor {
         Some(cursor) => query_visible_turns_with_frontier(
@@ -877,6 +933,7 @@ fn imported_chatgpt_candidate_records(
             source_window_start,
             params.source_window_end,
             params.max_records,
+            exact_repo,
         )?,
     };
     let mut records = Vec::new();
@@ -912,7 +969,7 @@ fn imported_chatgpt_candidate_records(
         metadata["source_path"] = json!(source_path);
         metadata["actor"] = json!(turn.actor);
         records.push(MemoryRecord {
-            id: format!("dreamsrc_{}", ids::sha256_hex(turn.id.as_bytes())),
+            id: synthetic_turn_id(&turn.id),
             profile_id: params.profile.as_str().to_string(),
             workspace_id: params.workspace.to_string(),
             repo_id: params.repo_id.map(str::to_string),
@@ -2094,6 +2151,7 @@ fn build_evidence_window(
     end: &str,
     scheduler_cursor: Option<&DreamSchedulerCursor>,
     active_records: &[MemoryRecord],
+    exact_repo: bool,
 ) -> Result<DreamEvidenceWindow> {
     let mut remaining = params.max_records.saturating_sub(active_records.len());
     let cursor_end = match scheduler_cursor {
@@ -2141,6 +2199,7 @@ fn build_evidence_window(
             start,
             cursor_end,
             remaining,
+            exact_repo,
         )?;
         remaining = remaining.saturating_sub(records.len());
         records
@@ -2179,6 +2238,7 @@ fn build_evidence_window(
             start,
             cursor_end,
             remaining,
+            exact_repo,
         )?;
         remaining = remaining.saturating_sub(records.len());
         records
@@ -2217,11 +2277,12 @@ fn build_evidence_window(
             start,
             params.source_window_end,
             remaining,
+            exact_repo,
         )?;
         remaining = remaining.saturating_sub(records.len());
         records
     };
-    let imported_memories = if remaining == 0 {
+    let imported_memories = if remaining == 0 || (exact_repo && params.repo_id.is_some()) {
         Vec::new()
     } else if let Some(cursor) = scheduler_cursor {
         query_memory_sources_with_frontier(

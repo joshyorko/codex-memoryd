@@ -40,6 +40,39 @@ fn scheduler_config(workspace: &str, max_batch_size: usize, automatic_apply: boo
     config
 }
 
+#[test]
+fn owner_approval_keeps_scheduled_dreamer_in_preview() {
+    let store = Store::open(":memory:").unwrap();
+    let mut config = scheduler_config("workspace", 100, true);
+    config.review_approval_public_key = Some("ab".repeat(32));
+    let service = Service::new(store, config);
+    let id = insert_memory_record(
+        &service.store,
+        "I will patch the daemon tomorrow.",
+        json!({"origin": "conclusion", "target": "user"}),
+    );
+    let before = service.store.get_record(&id).unwrap().unwrap();
+
+    let response = service.scheduled_dream(Some(RUN_NOW.to_string())).unwrap();
+    let run = response.run.expect("scheduled preview runs");
+    assert_eq!(run.mode, "preview");
+    assert!(run
+        .candidates
+        .iter()
+        .any(|candidate| candidate.supersedes.contains(&id)));
+    assert!(run.created.is_empty());
+    assert!(run.archived.is_empty());
+    assert!(run.consolidation_batch_id.is_none());
+    assert_eq!(service.store.count_records().unwrap(), 1);
+    assert_eq!(service.store.get_record(&id).unwrap().unwrap(), before);
+    assert!(service
+        .store
+        .dream_watermark(PROFILE, "workspace", None)
+        .unwrap()
+        .is_none());
+    assert!(!service.status().unwrap().dream_worker.automatic_apply);
+}
+
 fn insert_memory_record(store: &Store, content: &str, metadata: serde_json::Value) -> String {
     match store
         .upsert_record(&new_memory_record(content, metadata, vec![]))

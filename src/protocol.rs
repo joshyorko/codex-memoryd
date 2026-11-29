@@ -799,7 +799,7 @@ pub struct TurnMessage {
     pub metadata: Option<Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TurnSession {
     pub id: Option<String>,
     #[serde(default)]
@@ -856,14 +856,14 @@ pub struct ConclusionsRequest {
     pub record_type: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConclusionRejection {
     pub content: String,
     pub reason: String,
     pub code: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConclusionsResponse {
     pub created: Vec<String>,
     pub record_ids: Vec<String>,
@@ -973,7 +973,7 @@ pub struct EpisodeGetResponse {
 // Checkpoints (SPEC §6 addition — see SPEC §6.9)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CheckpointRequest {
     pub profile: Option<String>,
     pub workspace: Option<String>,
@@ -1000,9 +1000,11 @@ pub struct CheckpointRequest {
     pub commit: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckpointResponse {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_id: Option<String>,
     pub created_at: String,
 }
 
@@ -1398,6 +1400,36 @@ pub struct ScheduledDreamResponse {
     pub watermark_before: Option<String>,
     pub watermark_after: Option<String>,
     pub limits_hit: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsolidationReviewPreviewRequest {
+    pub profile: Option<String>,
+    pub workspace: Option<String>,
+    pub repo_id: Option<String>,
+    pub now: Option<String>,
+    pub since: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsolidationReviewGetRequest {
+    pub profile: Option<String>,
+    pub workspace: Option<String>,
+    pub repo_id: Option<String>,
+    pub batch_id: String,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsolidationReviewApplyRequest {
+    pub profile: Option<String>,
+    pub workspace: Option<String>,
+    pub repo_id: Option<String>,
+    pub batch_id: String,
+    pub digest: String,
+    pub approval: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

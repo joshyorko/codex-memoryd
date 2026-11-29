@@ -246,6 +246,49 @@ fn automatic_policy() -> ConsolidationPolicy {
 }
 
 #[test]
+fn owner_approval_denies_unsigned_stored_apply_at_the_mutation_boundary() {
+    let config = codex_memoryd::config::Config {
+        review_approval_public_key: Some("ab".repeat(32)),
+        ..Default::default()
+    };
+    let service = codex_memoryd::service::Service::new(Store::open(":memory:").unwrap(), config);
+    let store = &service.store;
+    let policy = automatic_policy();
+    let mut proposal = batch("owner-approval-fixture");
+    proposal.policy_digest = policy.digest();
+    let decision = ConsolidationDecision {
+        candidate_id: proposal.candidates[0].candidate_id.clone(),
+        output_digest: proposal.candidates[0].output_digest.clone(),
+        operation: ConsolidationOperation::AdoptStatement,
+        reason: "synthetic fixture".into(),
+        distinct_evidence_roots: vec!["root-1".into()],
+        supersedes: vec![],
+        validator: None,
+    };
+    store
+        .persist_consolidation_batch(
+            &proposal,
+            Some(std::slice::from_ref(&decision)),
+            "validated",
+        )
+        .unwrap();
+
+    let error = store
+        .apply_consolidation_proposal(&proposal.batch_id, &policy, &[decision])
+        .expect_err("the store requires an owner signature for consolidation");
+    assert_eq!(error.code, codex_memoryd::error::ErrorCode::PolicyDenied);
+    assert_eq!(store.count_records().unwrap(), 0);
+    assert_eq!(
+        store
+            .read_consolidation_proposal(&proposal.batch_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        "validated"
+    );
+}
+
+#[test]
 fn automatic_apply_is_idempotent_and_preview_cannot_apply() {
     let store = Store::open(":memory:").unwrap();
     let mut proposal = batch("output-a");

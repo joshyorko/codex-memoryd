@@ -9,9 +9,9 @@ use anyhow::Context;
 use axum::body::Body;
 use axum::extract::Query;
 use axum::extract::State;
-use axum::http::header;
 use axum::http::Request;
 use axum::http::StatusCode;
+use axum::http::{header, HeaderMap};
 use axum::middleware;
 use axum::middleware::Next;
 use axum::response::IntoResponse;
@@ -22,6 +22,7 @@ use axum::Json;
 use axum::Router;
 use serde::Serialize;
 use serde_json::Value;
+use subtle::ConstantTimeEq;
 
 use crate::error::{Error, ErrorCode};
 use crate::ids;
@@ -74,6 +75,18 @@ pub fn router(service: Service) -> Router {
         .route("/v1/procedures/recall", post(procedures_recall_handler))
         .route("/v1/checkpoints", post(checkpoints_handler))
         .route("/v1/dream", post(dream_handler))
+        .route(
+            "/v1/consolidation/review/preview",
+            post(consolidation_review_preview_handler),
+        )
+        .route(
+            "/v1/consolidation/review/get",
+            post(consolidation_review_get_handler),
+        )
+        .route(
+            "/v1/consolidation/review/apply",
+            post(consolidation_review_apply_handler),
+        )
         .route("/v1/consolidation/apply", post(consolidation_apply_handler))
         .route("/v1/consolidation/undo", post(consolidation_undo_handler))
         .route("/v1/sync/local-codex-memory", post(sync_handler))
@@ -185,13 +198,21 @@ async fn turns_handler(State(state): State<Arc<AppState>>, body: axum::body::Byt
 
 async fn conclusions_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let req = match parse_body(body).await {
         Ok(r) => r,
         Err(e) => return err_envelope(e),
     };
-    match state.service.conclusions(req) {
+    let operation = match native_write_operation(&state, &headers) {
+        Ok(operation) => operation,
+        Err(err) => return err_envelope(err),
+    };
+    match state
+        .service
+        .conclusions_for_operation(req, operation.as_ref())
+    {
         Ok(data) => {
             let warnings = if !data.rejected.is_empty() {
                 vec![format!(
@@ -319,13 +340,21 @@ async fn procedures_recall_handler(
 
 async fn checkpoints_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let req = match parse_body(body).await {
         Ok(r) => r,
         Err(e) => return err_envelope(e),
     };
-    match state.service.checkpoint(req) {
+    let operation = match native_write_operation(&state, &headers) {
+        Ok(operation) => operation,
+        Err(err) => return err_envelope(err),
+    };
+    match state
+        .service
+        .checkpoint_for_operation(req, operation.as_ref())
+    {
         Ok(data) => ok_envelope(data, vec![]),
         Err(e) => err_envelope(e),
     }
@@ -339,6 +368,63 @@ async fn dream_handler(State(state): State<Arc<AppState>>, body: axum::body::Byt
     match state.service.dream(req) {
         Ok(data) => ok_envelope(data, vec![]),
         Err(e) => err_envelope(e),
+    }
+}
+
+async fn consolidation_review_preview_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let principal = match authenticated_principal(&state, &headers) {
+        Ok(principal) => principal,
+        Err(err) => return err_envelope(err),
+    };
+    let req = match parse_body(body).await {
+        Ok(req) => req,
+        Err(err) => return err_envelope(err),
+    };
+    match state.service.preview_consolidation_review(req, principal) {
+        Ok(data) => ok_envelope(data, vec![]),
+        Err(err) => err_envelope(err),
+    }
+}
+
+async fn consolidation_review_get_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let principal = match authenticated_principal(&state, &headers) {
+        Ok(principal) => principal,
+        Err(err) => return err_envelope(err),
+    };
+    let req = match parse_body(body).await {
+        Ok(req) => req,
+        Err(err) => return err_envelope(err),
+    };
+    match state.service.get_consolidation_review(req, principal) {
+        Ok(data) => ok_envelope(data, vec![]),
+        Err(err) => err_envelope(err),
+    }
+}
+
+async fn consolidation_review_apply_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let principal = match authenticated_principal(&state, &headers) {
+        Ok(principal) => principal,
+        Err(err) => return err_envelope(err),
+    };
+    let req = match parse_body(body).await {
+        Ok(req) => req,
+        Err(err) => return err_envelope(err),
+    };
+    match state.service.apply_consolidation_review(req, principal) {
+        Ok(data) => ok_envelope(data, vec![]),
+        Err(err) => err_envelope(err),
     }
 }
 
@@ -440,6 +526,61 @@ async fn export_handler(
         }
         Err(e) => err_envelope(e),
     }
+}
+
+fn authenticated_principal<'a>(state: &'a AppState, headers: &HeaderMap) -> Result<&'a str, Error> {
+    let unauthorized = || Error::auth_missing("valid native writer authentication is required");
+    let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
+    let token = authorization
+        .next()
+        .and_then(|header| header.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|token| !token.is_empty())
+        .ok_or_else(unauthorized)?;
+    if authorization.next().is_some() {
+        return Err(unauthorized());
+    }
+    let digest = ids::sha256_hex(token.as_bytes());
+    let mut matches =
+        state
+            .service
+            .config
+            .native_write_principals
+            .iter()
+            .filter(|(principal, hash)| {
+                !principal.is_empty()
+                    && bool::from(
+                        hash.as_bytes()
+                            .ct_eq(digest.trim_start_matches("sha256:").as_bytes()),
+                    )
+            });
+    let (principal, _) = matches.next().ok_or_else(unauthorized)?;
+    if matches.next().is_some() {
+        return Err(unauthorized());
+    }
+    Ok(principal)
+}
+
+fn native_write_operation<'a>(
+    state: &'a AppState,
+    headers: &'a HeaderMap,
+) -> Result<Option<crate::store::NativeWriteOperation<'a>>, Error> {
+    let mut operation_ids = headers.get_all("idempotency-key").iter();
+    let Some(value) = operation_ids.next() else {
+        return Ok(None);
+    };
+    let id = value.to_str().ok().filter(|id| {
+        !id.is_empty()
+            && id.len() <= 128
+            && id.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
+            })
+    });
+    let id = id
+        .filter(|_| operation_ids.next().is_none())
+        .ok_or_else(|| Error::invalid_request("invalid Idempotency-Key"))?;
+    let principal = authenticated_principal(state, headers)?;
+    Ok(Some(crate::store::NativeWriteOperation { principal, id }))
 }
 
 async fn v1_transport_gate(

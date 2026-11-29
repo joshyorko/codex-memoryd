@@ -4,12 +4,12 @@
 //! machine-readable [`ErrorCode`] plus a human-readable message. The HTTP layer
 //! maps these onto the response envelope and an appropriate status code.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Stable error codes. These are part of the provider contract and MUST remain
 /// stable across minor versions (SPEC §14).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     InvalidRequest,
@@ -21,6 +21,7 @@ pub enum ErrorCode {
     PolicyDenied,
     SecretDetected,
     AuthMissing,
+    OperationConflict,
     ProfileBoundaryDenied,
     SyncSourceInvalid,
     NotFound,
@@ -51,6 +52,7 @@ impl ErrorCode {
             ErrorCode::PolicyDenied => "policy_denied",
             ErrorCode::SecretDetected => "secret_detected",
             ErrorCode::AuthMissing => "auth_missing",
+            ErrorCode::OperationConflict => "operation_conflict",
             ErrorCode::ProfileBoundaryDenied => "profile_boundary_denied",
             ErrorCode::SyncSourceInvalid => "sync_source_invalid",
             ErrorCode::NotFound => "not_found",
@@ -77,6 +79,7 @@ impl ErrorCode {
             }
             ErrorCode::UnknownProfile | ErrorCode::UnknownWorkspace | ErrorCode::NotFound => 404,
             ErrorCode::AuthMissing => 401,
+            ErrorCode::OperationConflict => 409,
             ErrorCode::PolicyDenied
             | ErrorCode::SecretDetected
             | ErrorCode::ProfileBoundaryDenied => 422,
@@ -105,7 +108,7 @@ impl fmt::Display for ErrorCode {
 }
 
 /// The provider error type. Carries a stable code and a message.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Error {
     pub code: ErrorCode,
     pub message: String,
