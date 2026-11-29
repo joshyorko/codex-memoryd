@@ -74,9 +74,9 @@ digest, store identity, policy, and signature before it returns any apply
 receipt. For first apply it also verifies the frozen dependencies, then
 commits the exact actions and applied record IDs in one transaction. A changed
 or withdrawn dependency requires a fresh preview and approval. A valid replay
-returns the original applied record IDs. Direct Dream and legacy consolidation
-apply controls are disabled when a review key is configured. Reviewed batches
-are ineligible for the automatic apply and undo APIs.
+returns the original applied record IDs. A review key disables unsigned Dream
+apply, patch apply, patch rollback, and legacy consolidation apply and undo.
+Reviewed batches require signed apply regardless of the automatic policy.
 
 ### Executor approval handoff
 
@@ -97,9 +97,13 @@ and one database. [MemoryD tunnel and Executor inventory](https://github.com/jos
 
 ## Scheduled consolidation
 
-Automatic adoption is off by default. Set `[dream] automatic_apply = true`
-in TOML or `CODEX_MEMORYD_DREAM_AUTOMATIC_APPLY=true`; the environment override
-takes precedence. Proposal persistence freezes supersession target revisions,
+Automatic adoption is off by default. When `review_approval_public_key` is
+configured, scheduled Dream runs remain preview-only. The store requires a
+signed proposal for consolidation apply and disables legacy undo.
+On stores without an approval key, the operator can enable automatic adoption
+with `[dream] automatic_apply = true` or the
+`CODEX_MEMORYD_DREAM_AUTOMATIC_APPLY` environment override.
+Proposal persistence freezes supersession target revisions,
 including source IDs and metadata. Apply rejects changed targets; undo preserves
 later edits to either side of a supersession. Proposals lacking required revision
 snapshots fail closed rather than deriving fresh authority during recovery.

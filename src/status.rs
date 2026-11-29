@@ -46,7 +46,8 @@ pub fn build_status(store: &Store, config: &Config, metrics: &Metrics) -> Result
     let last_dream = store.last_dream_run().unwrap_or(None);
     let pending_writes = 0; // writes are synchronous in the MVP
     let dream_scheduler = dream_scheduler_status(store, config)?;
-    let dream_worker = dream_worker_status(config, &dream_scheduler);
+    let mut dream_worker = dream_worker_status(config, &dream_scheduler);
+    dream_worker.automatic_apply &= !store.owner_approval_required();
     let adjacent_runtime = adjacent_runtime_status(config);
 
     if !writable {

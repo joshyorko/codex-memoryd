@@ -456,6 +456,7 @@ fn enforce_consolidation_budget(
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+    review_approval_public_key: Option<String>,
     fts_enabled: bool,
     path: PathBuf,
     degraded_reasons: Vec<String>,
@@ -551,12 +552,33 @@ impl Store {
 
         let mut store = Store {
             pool,
+            review_approval_public_key: None,
             fts_enabled: false,
             path,
             degraded_reasons: Vec::new(),
         };
         store.migrate()?;
         Ok(store)
+    }
+
+    pub(crate) fn with_review_approval_key(mut self, public_key: Option<String>) -> Self {
+        if public_key.is_some() {
+            self.review_approval_public_key = public_key;
+        }
+        self
+    }
+
+    pub(crate) fn owner_approval_required(&self) -> bool {
+        self.review_approval_public_key.is_some()
+    }
+
+    pub(crate) fn require_unsigned_dream_allowed(&self) -> Result<()> {
+        if self.owner_approval_required() {
+            return Err(Error::policy(
+                "Dreamer mutations require proposal-bound owner approval",
+            ));
+        }
+        Ok(())
     }
 
     fn conn(&self) -> Result<r2d2::PooledConnection<SqliteConnectionManager>> {
@@ -1272,6 +1294,9 @@ impl Store {
         decisions: &[ConsolidationDecision],
         auth: Option<&ConsolidationReviewAuthorization<'_>>,
     ) -> Result<Vec<String>> {
+        if auth.is_none() {
+            self.require_unsigned_dream_allowed()?;
+        }
         let mode = if auth.is_some() {
             ConsolidationMode::Reviewed
         } else {
@@ -1297,7 +1322,9 @@ impl Store {
                 .ok_or_else(|| Error::not_found("consolidation proposal not found"))?;
             let reviewed = if let Some(auth) = auth {
                 let proposal = Self::read_consolidation_review_on(tx, batch_id)?;
-                proposal.verify_approval(auth)?;
+                let key = self.review_approval_public_key.as_deref()
+                    .ok_or_else(|| Error::policy("reviewed consolidation approval is not configured"))?;
+                proposal.verify_approval(auth, key)?;
                 let instance_id: String = tx.query_row(
                     "SELECT instance_id FROM instance_metadata WHERE singleton_key = 'default'",
                     [], |row| row.get(0),
@@ -1694,6 +1721,7 @@ impl Store {
     /// Guarded inverse for an applied batch. Records changed after adoption
     /// are left untouched; this is never a whole-database rollback.
     pub fn undo_consolidation_proposal(&self, batch_id: &str) -> Result<Vec<String>> {
+        self.require_unsigned_dream_allowed()?;
         self.transaction_immediate(|tx| {
             Self::reject_reviewed_batch(tx, batch_id)?;
             let status: String = tx

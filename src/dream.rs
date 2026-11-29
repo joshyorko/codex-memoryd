@@ -361,6 +361,9 @@ fn run_in_scope(
     params: &DreamParams,
     exact_repo: bool,
 ) -> Result<(DreamResponse, bool)> {
+    if params.mode == "apply" {
+        store.require_unsigned_dream_allowed()?;
+    }
     check_deadline(params)?;
     let mut scheduler_cursor = params.recency_cutoff.and_then(parse_scheduler_cursor);
     if let Some(cursor) = scheduler_cursor.as_mut() {
@@ -584,6 +587,7 @@ fn run_in_scope(
     for newer in &candidate_records {
         check_deadline(params)?;
         let newer_state = state_for_record(newer);
+        let mut reviewed_targets = Vec::new();
         for older in &candidate_records {
             check_deadline(params)?;
             if newer.id == older.id
@@ -596,6 +600,10 @@ fn run_in_scope(
                 continue;
             }
             if supersedes(newer, older, &newer_state) {
+                if exact_repo {
+                    reviewed_targets.push(older.id.clone());
+                    continue;
+                }
                 let reason = format!(
                     "newer {} evidence supersedes older {} state",
                     newer_state,
@@ -614,6 +622,21 @@ fn run_in_scope(
                     vec![older.id.clone()],
                 );
             }
+        }
+        if !reviewed_targets.is_empty() {
+            reviewed_targets.sort();
+            push_candidate(
+                &mut candidates,
+                &mut rejected,
+                newer,
+                "supersede",
+                &newer.content,
+                &newer_state,
+                is_drift_prone(&newer.content),
+                valid_until_for(newer),
+                Some("newer settled evidence supersedes older records".to_string()),
+                reviewed_targets,
+            );
         }
     }
 

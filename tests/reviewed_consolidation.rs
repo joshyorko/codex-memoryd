@@ -498,7 +498,7 @@ fn changed_source_and_target_revisions_reject_reviewed_apply_without_writes() {
 }
 
 #[test]
-fn reviewed_correction_coalesces_promotion_and_supersession() {
+fn reviewed_correction_freezes_both_targets_for_one_replacement() {
     let server = TestServer::start();
     let http = client();
     let service = Service::new(Store::open(&server.db_path).unwrap(), config());
@@ -526,6 +526,10 @@ fn reviewed_correction_coalesces_promotion_and_supersession() {
         "Storage backend is still TBD; evaluating options.",
         "2026-06-01T00:00:00Z",
     );
+    let another_old = conclusion(
+        "Storage backend is still TBD; evaluating supported options.",
+        "2026-06-01T01:00:00Z",
+    );
     let newer = conclusion(
         "Decision: storage uses rusqlite with bundled SQLite. The backend is no longer TBD.",
         "2026-06-02T00:00:00Z",
@@ -545,6 +549,7 @@ fn reviewed_correction_coalesces_promotion_and_supersession() {
     assert_eq!(actions.len(), 1);
     assert_eq!(actions[0]["record_id"], newer);
     assert!(actions[0]["supersedes"][&older].is_string());
+    assert!(actions[0]["supersedes"][&another_old].is_string());
     let result = post(
         &http,
         &server.base,
@@ -559,13 +564,9 @@ fn reviewed_correction_coalesces_promotion_and_supersession() {
     let applied = json_body(result);
     assert!(status.is_success(), "correction apply failed: {applied}");
     assert_eq!(applied["data"]["record_ids"], json!([newer]));
-    assert_eq!(
-        service
-            .store
-            .get_record(&older)
-            .unwrap()
-            .unwrap()
-            .superseded_by,
-        Some(newer)
-    );
+    for id in [older, another_old] {
+        let record = service.store.get_record(&id).unwrap().unwrap();
+        assert!(record.archived);
+        assert_eq!(record.superseded_by.as_deref(), Some(newer.as_str()));
+    }
 }

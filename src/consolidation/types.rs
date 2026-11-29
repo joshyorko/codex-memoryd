@@ -243,7 +243,6 @@ pub(crate) struct ConsolidationReviewAuthorization<'a> {
     pub scope: (&'a str, &'a str, Option<&'a str>),
     pub digest: &'a str,
     pub approval: &'a str,
-    pub public_key: &'a str,
 }
 
 impl ConsolidationReviewProposal {
@@ -284,6 +283,7 @@ impl ConsolidationReviewProposal {
     pub(crate) fn verify_approval(
         &self,
         auth: &ConsolidationReviewAuthorization<'_>,
+        public_key: &str,
     ) -> crate::error::Result<()> {
         use crate::error::{Error, ErrorCode};
         self.check_scope(auth.principal, auth.scope)?;
@@ -294,7 +294,7 @@ impl ConsolidationReviewProposal {
             ));
         }
         let denied = || Error::policy("valid proposal-bound approval is required");
-        let key = decode_hex::<32>(auth.public_key).ok_or_else(denied)?;
+        let key = decode_hex::<32>(public_key).ok_or_else(denied)?;
         let signature = decode_hex::<64>(auth.approval).ok_or_else(denied)?;
         let message = serde_json::to_vec(&[
             REVIEW_APPROVAL_DOMAIN,

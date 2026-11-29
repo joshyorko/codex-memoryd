@@ -249,7 +249,7 @@ pub struct Service {
 impl Service {
     pub fn new(store: Store, config: Config) -> Service {
         Service {
-            store,
+            store: store.with_review_approval_key(config.review_approval_public_key.clone()),
             config: Arc::new(config),
             metrics: Arc::new(Metrics::new()),
         }
@@ -2586,7 +2586,7 @@ impl Service {
         patch_run_id: Option<&str>,
     ) -> Result<DreamResponse> {
         let mode = req.mode.unwrap_or_else(|| "preview".to_string());
-        if mode == "apply" && self.config.review_approval_public_key.is_some() {
+        if mode == "apply" && self.store.owner_approval_required() {
             return Err(Error::policy(
                 "this store requires the reviewed consolidation apply endpoint",
             ));
@@ -2719,7 +2719,8 @@ impl Service {
     pub fn scheduled_dream(&self, now: Option<String>) -> Result<ScheduledDreamResponse> {
         let cfg = self.config.dream_scheduler;
         let simulated_now = now.is_some();
-        let mode = scheduled_dream_mode(cfg.automatic_apply);
+        let automatic_apply = cfg.automatic_apply && !self.store.owner_approval_required();
+        let mode = scheduled_dream_mode(automatic_apply);
         let profile = self.resolve_profile(&Some(self.config.default_profile.clone()))?;
         let workspace = self.config.default_workspace.clone();
         let now = now.unwrap_or_else(ids::now_rfc3339);
@@ -2828,7 +2829,7 @@ impl Service {
         let mut input_window_limited = false;
         let mut input_budget_limit = None;
         let result = if command_mode {
-            if cfg.automatic_apply {
+            if automatic_apply {
                 Err(Error::invalid_request(
                     "scheduled command providers are preview-only",
                 ))
@@ -2929,7 +2930,7 @@ impl Service {
                     recency_cutoff: scheduler_cursor.as_deref().or(watermark_before.as_deref()),
                     include_archived_sources: false,
                     max_records: cfg.max_batch_size,
-                    max_candidates: (!cfg.automatic_apply).then_some(cfg.max_candidates),
+                    max_candidates: (!automatic_apply).then_some(cfg.max_candidates),
                     patch_run_id: None,
                     deadline: None,
                 },
@@ -2945,7 +2946,7 @@ impl Service {
                 if let Some(limit) = input_budget_limit {
                     limits_hit.push(limit.to_string());
                 }
-                if cfg.automatic_apply && !command_mode {
+                if automatic_apply && !command_mode {
                     max_candidates_hit |= self.filter_applied_scheduled_candidates(
                         &mut run,
                         &profile,
@@ -2967,34 +2968,11 @@ impl Service {
                             &provider_config.model,
                             &context,
                         ) {
-                            let provider_start = run.observations.len();
                             run.observations.extend(
                                 observations
                                     .into_iter()
                                     .filter_map(|value| serde_json::from_value(value).ok()),
                             );
-                            if mode == "apply" && !cfg.automatic_apply {
-                                let deterministic_attempts =
-                                    run.candidates.len().saturating_add(run.rejected.len());
-                                let remaining_candidates = if max_candidates_hit {
-                                    0
-                                } else {
-                                    cfg.max_candidates.saturating_sub(deterministic_attempts)
-                                };
-                                if promote_provider_observations(
-                                    &self.store,
-                                    profile.as_str(),
-                                    &workspace,
-                                    run.repo_id.as_deref(),
-                                    &run.run_id,
-                                    &mut run.observations[provider_start..],
-                                    &mut run.created,
-                                    &mut run.archived,
-                                    remaining_candidates,
-                                ) {
-                                    max_candidates_hit = true;
-                                }
-                            }
                         }
                     }
                 }
@@ -3009,7 +2987,7 @@ impl Service {
                 if input_window_full {
                     limits_hit.push("max_input_records".to_string());
                 }
-                if cfg.automatic_apply && !command_mode {
+                if automatic_apply && !command_mode {
                     self.apply_governed_deterministic_batch(&mut run, &profile, &workspace, &now)?;
                 }
                 let status = if limits_hit.is_empty() {
@@ -3245,17 +3223,11 @@ impl Service {
         let profile = self.resolve_profile(&req.profile)?;
         let workspace = self.resolve_workspace(&req.workspace);
         let repo = review_repo_id(&req.repo_id)?;
-        let public_key = self
-            .config
-            .review_approval_public_key
-            .as_deref()
-            .ok_or_else(|| Error::policy("reviewed consolidation approval is not configured"))?;
         let auth = ConsolidationReviewAuthorization {
             principal,
             scope: (profile.as_str(), &workspace, repo.as_deref()),
             digest: &req.digest,
             approval: &req.approval,
-            public_key,
         };
         let policy = reviewed_deterministic_policy(&profile);
         let record_ids = self
@@ -3273,7 +3245,7 @@ impl Service {
         &self,
         req: ConsolidationApplyRequest,
     ) -> Result<ConsolidationApplyResponse> {
-        if self.config.review_approval_public_key.is_some() {
+        if self.store.owner_approval_required() {
             return Err(Error::policy(
                 "unreviewed consolidation controls are disabled on this store",
             ));
@@ -3308,7 +3280,7 @@ impl Service {
         &self,
         req: ConsolidationUndoRequest,
     ) -> Result<ConsolidationUndoResponse> {
-        if self.config.review_approval_public_key.is_some() {
+        if self.store.owner_approval_required() {
             return Err(Error::policy(
                 "unreviewed consolidation controls are disabled on this store",
             ));
@@ -3334,6 +3306,7 @@ impl Service {
         workspace: &str,
         now: &str,
     ) -> Result<()> {
+        self.store.require_unsigned_dream_allowed()?;
         let policy = governed_deterministic_policy(profile);
         let candidate_repo_scope = |candidate: &DreamCandidate| -> Result<Option<String>> {
             let mut boundary = run.repo_id.clone().map(Some);
@@ -3546,7 +3519,7 @@ impl Service {
     }
 
     pub fn patch_apply(&self, req: MemoryPatchApplyRequest) -> Result<MemoryPatchApplyResponse> {
-        if self.config.review_approval_public_key.is_some() {
+        if self.store.owner_approval_required() {
             return Err(Error::policy(
                 "this store requires the reviewed consolidation apply endpoint",
             ));
@@ -3652,6 +3625,9 @@ impl Service {
         &self,
         req: MemoryPatchRollbackRequest,
     ) -> Result<MemoryPatchRollbackResponse> {
+        if !req.preview {
+            self.store.require_unsigned_dream_allowed()?;
+        }
         let profile = self.resolve_profile(&req.profile)?;
         let workspace = self.resolve_workspace(&req.workspace);
         let repo_id = self.register_repo(&req.repo)?;
@@ -5450,6 +5426,7 @@ fn scheduled_dream_mode(automatic_apply: bool) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn promote_provider_observations(
     store: &Store,
     profile: &str,
@@ -5578,6 +5555,7 @@ fn promote_provider_observations(
     attempts >= max_candidates && max_candidates > 0
 }
 
+#[cfg(test)]
 fn sanitized_provider_observation_metadata(observation: &DreamObservation) -> Value {
     json!({
         "id": sanitized_provider_metadata_string(&observation.id),
@@ -5592,6 +5570,7 @@ fn sanitized_provider_observation_metadata(observation: &DreamObservation) -> Va
     })
 }
 
+#[cfg(test)]
 fn sanitized_provider_metadata_string(value: &str) -> String {
     match policy::screen_content(value, 512) {
         PolicyDecision::Accept(value) => value,
