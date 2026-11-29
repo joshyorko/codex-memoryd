@@ -106,8 +106,10 @@ verified_provenance() {
     ' "$file" >/dev/null
 }
 
-prove_platform() {
+prove_platform() (
     local source=$1 provenance=$2 arch=$3 out=$4 platform expected status=0
+    local snapshot_proxy_pid port_file
+    local -a snapshot_args=()
     case "$arch" in amd64|arm64) ;; *) return 1 ;; esac
     platform=linux/$arch
     test "$(git -C "$source" rev-parse HEAD)" = "$commit"
@@ -124,7 +126,21 @@ prove_platform() {
     test "$(docker buildx version)" = "$(jq -er --arg p "$platform" '.oci_build_tools[$p].buildx' "$provenance")"
     test "$(docker buildx inspect --bootstrap | sed -n 's/^BuildKit version:[[:space:]]*//p')" = \
         "$(jq -er --arg p "$platform" '.oci_build_tools[$p].buildkit' "$provenance")"
-    docker buildx build --platform "$platform" \
+    if [ "${RECOVERY_OPERATION:-}" = recover-v012-proof ]; then
+        port_file="$out/snapshot-port"
+        python3 scripts/debian-release-snapshot.py --port-file "$port_file" &
+        snapshot_proxy_pid=$!
+        trap 'kill "$snapshot_proxy_pid" 2>/dev/null || true; rm -f "$port_file"' EXIT
+        for _ in {1..30}; do
+            [ ! -s "$port_file" ] || break
+            kill -0 "$snapshot_proxy_pid"
+            sleep 1
+        done
+        [[ "$(cat "$port_file")" =~ ^[0-9]+$ ]]
+        snapshot_args=(--network host --allow network.host
+                       --build-arg "HTTP_PROXY=http://127.0.0.1:$(cat "$port_file")")
+    fi
+    docker buildx build --platform "$platform" "${snapshot_args[@]}" \
         --build-arg "SOURCE_DATE_EPOCH=$(git -C "$source" show -s --format=%ct HEAD)" \
         --label "org.opencontainers.image.source=https://github.com/$repo" \
         --label "org.opencontainers.image.version=$tag" \
@@ -134,7 +150,7 @@ prove_platform() {
     test "$(jq -er '."containerimage.digest"' "$out/build.json")" = "$expected"
     python3 "$source/scripts/inspect_oci_layers.py" summarize --archive "$out/image.tar" \
         --manifest "$expected" >/dev/null
-}
+)
 
 diagnose_platform() {
     local provenance=$1 arch=$2 proof=$3 original=$4 expected
