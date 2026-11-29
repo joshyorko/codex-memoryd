@@ -1,3 +1,6 @@
+#[path = "support/primary_checkpoint.rs"]
+mod primary_checkpoint;
+
 use codex_memoryd::domain::{Portability, RecordType, Scope, Sensitivity, VisibleTurn};
 use codex_memoryd::ids;
 use codex_memoryd::protocol::{
@@ -173,6 +176,18 @@ fn check_oversized_command_preview(content: String) {
         !marker.exists(),
         "oversized evidence must not reach the provider"
     );
+    let status = service.status().expect("status after recovered fallback");
+    assert!(
+        !status
+            .degraded_reasons
+            .iter()
+            .any(|reason| reason.contains("last Dreamer run failed")),
+        "a successful scheduled fallback must replace the failed preflight in status"
+    );
+    assert!(status
+        .last_dream
+        .as_ref()
+        .is_some_and(|run| run.status == "ok_with_limits"));
 
     let second = service.scheduled_dream(None).unwrap();
     assert_ne!(second.watermark_before, first.watermark_before);
@@ -433,9 +448,15 @@ fn scheduled_command_excludes_archived_sources_from_preview() {
         })
         .unwrap();
 
-    service
+    let _second = service
         .scheduled_dream(Some("2040-01-01T00:00:00Z".into()))
         .unwrap();
+    // This invocation drains the first fixed-frontier band. The late row is
+    // eligible in the next band, which is opened by the following invocation.
+    let third = service
+        .scheduled_dream(Some("2050-01-01T00:00:00Z".into()))
+        .unwrap();
+    assert_eq!(third.status, "ok_with_limits");
     let body = std::fs::read_to_string(capture_path).unwrap();
     assert!(body.contains("Post-watermark source"), "body={body}");
     assert!(!body.contains("Pre-watermark source"), "body={body}");
@@ -722,16 +743,13 @@ fn deterministic_automatic_schedule_uses_governed_apply_boundary() {
     config.dream_scheduler.min_session_age_seconds = 0;
     config.dream_scheduler.min_turn_count = 0;
     let svc = codex_memoryd::service::Service::new(store.clone(), config);
-    svc.conclusions(codex_memoryd::protocol::ConclusionsRequest {
-        profile: Some("personal".into()),
-        workspace: Some("ws".into()),
-        repo: None,
-        target: Some("user".into()),
-        conclusions: Some(vec!["Decision: use concise summaries".into()]),
-        metadata: None,
-        record_type: Some("decision".into()),
-    })
-    .unwrap();
+    primary_checkpoint::capture(
+        &svc,
+        "personal",
+        "ws",
+        None,
+        "Decision: use concise summaries",
+    );
     let result = svc
         .scheduled_dream(Some("2030-01-01T00:00:00Z".into()))
         .unwrap();

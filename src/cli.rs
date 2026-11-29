@@ -81,6 +81,9 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// Identify the native lifecycle protocol used by repository helpers.
+    #[command(hide = true)]
+    NativeLifecycleProtocol,
     /// Initialize product runtime config and directories.
     Init {
         /// Initialize repo-local .dogfood layout for development.
@@ -416,6 +419,15 @@ pub enum McpCommand {
         /// Opt in to write-capable MCP tools. The default stdio surface is read-only.
         #[arg(long, conflicts_with = "read_only")]
         write_tools: bool,
+        /// Attach to an existing loopback HTTP daemon without opening local storage.
+        #[arg(long, conflicts_with = "write_tools")]
+        daemon: bool,
+        /// Fixed daemon profile; tool arguments cannot select another profile.
+        #[arg(long, requires = "daemon")]
+        profile: Option<String>,
+        /// Fixed daemon workspace; tool arguments cannot select another workspace.
+        #[arg(long, requires = "daemon")]
+        workspace: Option<String>,
     },
     /// Manage the owned Codex MCP config block.
     Codex {
@@ -1053,17 +1065,27 @@ fn validate_runtime_environment() -> Result<()> {
 fn is_database_free_command(command: &Command) -> bool {
     matches!(
         command,
-        Command::Bundle {
-            command: BundleCommand::Inspect { .. }
-        } | Command::Import {
-            command: ImportCommand::PccReplay { .. }
-        }
+        Command::NativeLifecycleProtocol
+            | Command::Bundle {
+                command: BundleCommand::Inspect { .. }
+            }
+            | Command::Import {
+                command: ImportCommand::PccReplay { .. }
+            }
     )
 }
 
 fn validate_cli_preflight(cli: &Cli) -> Result<()> {
     let database_free_inspect = is_database_free_command(&cli.command);
-    if cli.runtime.is_none() && !database_free_inspect {
+    // Explicit daemon attachment does not use managed runtime configuration.
+    let explicit_daemon_attachment = cli.url.is_some()
+        && matches!(
+            &cli.command,
+            Command::Mcp {
+                command: McpCommand::Stdio { daemon: true, .. }
+            }
+        );
+    if cli.runtime.is_none() && !database_free_inspect && !explicit_daemon_attachment {
         validate_runtime_environment()?;
     }
 
@@ -1094,6 +1116,10 @@ fn dispatch(cli: Cli) -> Result<()> {
     validate_cli_preflight(&cli)?;
 
     match &cli.command {
+        Command::NativeLifecycleProtocol => {
+            println!("memoryd-pidfd-v1");
+            Ok(())
+        }
         Command::Init {
             dogfood,
             host,
@@ -1190,6 +1216,10 @@ fn dispatch(cli: Cli) -> Result<()> {
                     runtime.runtime,
                     RuntimeKind::Container | RuntimeKind::ComposeDev
                 ) {
+                    let report = native_runtime::status(runtime);
+                    print_json(&report)?;
+                } else if native_runtime::native_process_unverified(runtime) {
+                    // A responsive endpoint does not prove PID ownership.
                     let report = native_runtime::status(runtime);
                     print_json(&report)?;
                 } else if let Ok(body) = native_runtime::http_get(&format!(
@@ -2425,7 +2455,34 @@ fn dispatch(cli: Cli) -> Result<()> {
             McpCommand::Stdio {
                 read_only: _,
                 write_tools,
+                daemon,
+                profile,
+                workspace,
             } => {
+                if *daemon {
+                    if cli.local
+                        || cli.db.is_some()
+                        || cli.config.is_some()
+                        || cli.runtime.is_some()
+                    {
+                        return Err(error::Error::invalid_request(
+                            "daemon MCP conflicts with --local, --db, --config, and --runtime",
+                        ));
+                    }
+                    let endpoint = cli.url.as_deref().ok_or_else(|| {
+                        error::Error::invalid_request("daemon MCP requires an explicit --url")
+                    })?;
+                    let profile = profile.as_deref().ok_or_else(|| {
+                        error::Error::invalid_request("daemon MCP requires --profile")
+                    })?;
+                    let workspace = workspace.as_deref().ok_or_else(|| {
+                        error::Error::invalid_request("daemon MCP requires --workspace")
+                    })?;
+                    let client = codex_memoryd::daemon_client::DaemonClient::new(
+                        endpoint, profile, workspace,
+                    )?;
+                    return mcp::run_stdio_daemon(client);
+                }
                 let service = cli.open_service(None)?;
                 mcp::run_stdio(service, *write_tools)?;
                 Ok(())
@@ -2750,37 +2807,76 @@ fn container_mcp_database(runtime: &RuntimeOptions) -> Result<(String, String)> 
         ));
     }
 
-    let parent = database.parent().ok_or_else(|| {
+    let configured_parent = database.parent().ok_or_else(|| {
         error::Error::invalid_request(format!(
             "container MCP database path has no usable parent directory: {}; set CODEX_MEMORYD_DB=/path/to/memory.db",
             database.display()
         ))
     })?;
-    let metadata = std::fs::metadata(parent).map_err(|err| {
+    let metadata = std::fs::metadata(configured_parent).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             error::Error::invalid_request(format!(
                 "container MCP database parent directory does not exist: {}; create it with mkdir -p {} or set CODEX_MEMORYD_DB to an existing directory",
-                parent.display(),
-                parent.display()
+                configured_parent.display(),
+                configured_parent.display()
             ))
         } else {
             error::Error::invalid_request(format!(
                 "container MCP database parent directory is not usable: {} ({err}); check permissions or set CODEX_MEMORYD_DB to an accessible directory",
-                parent.display()
+                configured_parent.display()
             ))
         }
     })?;
     if !metadata.is_dir() {
         return Err(error::Error::invalid_request(format!(
             "container MCP database parent is not a directory: {}; set CODEX_MEMORYD_DB to a file inside an existing directory",
-            parent.display()
+            configured_parent.display()
         )));
     }
 
-    let parent = std::fs::canonicalize(parent).map_err(|err| {
+    let configured_parent = std::fs::canonicalize(configured_parent).map_err(|err| {
         error::Error::invalid_request(format!(
             "container MCP database parent cannot be resolved safely: {} ({err}); set CODEX_MEMORYD_DB to an accessible absolute path",
-            parent.display()
+            configured_parent.display()
+        ))
+    })?;
+    let resolved_database = match std::fs::symlink_metadata(&database) {
+        Ok(_) => {
+            let resolved = std::fs::canonicalize(&database).map_err(|err| {
+                error::Error::invalid_request(format!(
+                    "container MCP database cannot be resolved safely: {} ({err})",
+                    database.display()
+                ))
+            })?;
+            if !std::fs::metadata(&resolved)
+                .map_err(error::Error::from)?
+                .is_file()
+            {
+                return Err(error::Error::invalid_request(format!(
+                    "container MCP database path is not a file: {}",
+                    database.display()
+                )));
+            }
+            resolved
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => configured_parent.join(filename),
+        Err(err) => {
+            return Err(error::Error::invalid_request(format!(
+                "container MCP database path is not usable: {} ({err})",
+                database.display()
+            )))
+        }
+    };
+    let resolved_parent = resolved_database.parent().ok_or_else(|| {
+        error::Error::invalid_request(format!(
+            "container MCP database path has no usable parent directory: {}",
+            resolved_database.display()
+        ))
+    })?;
+    let parent = std::fs::canonicalize(resolved_parent).map_err(|err| {
+        error::Error::invalid_request(format!(
+            "container MCP database parent cannot be resolved safely: {} ({err}); set CODEX_MEMORYD_DB to an accessible absolute path",
+            resolved_parent.display()
         ))
     })?;
     if parent == Path::new("/") {
@@ -2798,7 +2894,25 @@ fn container_mcp_database(runtime: &RuntimeOptions) -> Result<(String, String)> 
             "container MCP database parent cannot be represented safely in a Docker/Podman --volume mount: {parent}; use a path without ':' or control characters, or set CODEX_MEMORYD_DB to a safe directory"
         )));
     }
-    Ok((parent.to_string(), filename.to_string()))
+    let resolved_filename = resolved_database
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+        .ok_or_else(|| {
+            error::Error::invalid_request(format!(
+                "container MCP database path must name a UTF-8 file: {}; set CODEX_MEMORYD_DB=/path/to/memory.db",
+                resolved_database.display()
+            ))
+        })?;
+    if resolved_filename
+        .chars()
+        .any(|character| character.is_control() || character == ':')
+    {
+        return Err(error::Error::invalid_request(
+            "resolved container MCP database filename contains characters that cannot be represented safely; set CODEX_MEMORYD_DB to a normal filename",
+        ));
+    }
+    Ok((parent.to_string(), resolved_filename.to_string()))
 }
 
 fn toml_basic_string(value: &str, label: &str) -> Result<String> {

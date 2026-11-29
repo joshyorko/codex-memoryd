@@ -66,19 +66,46 @@ command is not dispatched. A deterministic preview processes that one record,
 records the input limit, and advances only that source-kind cursor so later
 evidence remains eligible. Other provider failures do not advance the successful
 scheduled watermark. A scheduled command's first scan has no prior cutoff;
-it does not inherit a manual apply watermark. Later scans use only their own
+it does not inherit a manual apply watermark. Later scans use only the
 persisted scheduled cursor, including after a restart or failed provider call.
 This empty first cutoff does not authorize archived-source replay. Manual jobs
 retain their existing omitted-cutoff default and explicit replay behavior.
-Process-group children are terminated; orphan reaping remains the operating
-system's job.
+A recovered deterministic fallback also records a later
+status-visible `ok_with_limits` receipt while retaining the provider budget
+rejection in audit history. Completed unbounded simulated-clock scans retain
+their rowid frontier even when the simulated clock does not advance. Scheduler
+frontiers use persisted logical rowids for visible turns, conclusions,
+checkpoints, imported sources, and memory records. Existing rows retain their
+SQLite rowid during migration, while later inserts receive a logical rowid
+above every saved cursor frontier; hard-deleting a physical maximum can no
+longer make a replacement insert invisible. Each bounded band caps every
+source stream at its captured logical rowid frontier. Memory record contents
+are materialized by the same filtered query that checks the frontier, so a
+later pooled read cannot substitute a post-frontier update into the evidence
+window. The next band also checks rows inserted after that cap, including rows
+whose source timestamp was backdated below the prior band's end. The first
+bounded band after an unbounded scan uses the same post-frontier catch-up, so arrivals
+between that snapshot and the next band are not lost below the timestamp
+watermark. Existing-row updates that affect scheduler-visible evidence and
+eligibility changes allocate a per-record mutation sequence in the same SQLite
+transaction: provenance upserts, supersession and invalidation, consolidation
+reuse and undo, restore, and promotion. The scheduler captures that sequence
+with the rowid frontier so an uncommitted update cannot be skipped because its
+wall-clock timestamp predates a scan. Archiving and quarantine remove rows from
+eligible selection; a later reactivation advances the sequence. Previously
+selected active records may provide comparison context, but only a record
+selected in the current evidence window can emit stale or supersession
+candidates. Process-group children are terminated; orphan reaping remains the
+operating system's job.
 
 Managed readiness accepts `local_only`, or `degraded` only when the reported
 store is writable SQLite at the current schema, the exact configured
 profile/workspace pair exists, exposure/auth fields are loopback-only, and
 the sole degradation reason matches a persisted failed preview Dreamer receipt.
 Native readiness checks the configured host database path; managed containers
-check `/data/memory.db`, the path passed to the daemon inside the container.
+check both the host directory mounted at `/data` and the exact configured
+`/data/<filename>` path passed to the daemon inside the container. Reusing a
+container with a stale database filename is refused before it is started.
 `/v1/status` reports `features.configured_scope` using an exact workspace query,
 rather than combining global profile and workspace lists. A healthy empty store
 can start before its first workspace is created.

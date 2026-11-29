@@ -1,5 +1,7 @@
 //! Productized local runtime management for the native binary mode.
 
+mod native_process;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -157,6 +159,7 @@ impl RuntimeOptions {
         let runtime_env = read_runtime_env(&home.join("runtime.env"));
         let endpoint_overridden =
             host_override.is_some() || port_override.is_some() || bind_override.is_some();
+        let endpoint_address_overridden = host_override.is_some() || port_override.is_some();
         let (runtime, runtime_source) = resolve_runtime(runtime, &runtime_env);
         let process_bind = env_value("CODEX_MEMORYD_BIND");
         let runtime_env_bind = runtime_env_value(&runtime_env, "CODEX_MEMORYD_BIND");
@@ -169,6 +172,9 @@ impl RuntimeOptions {
         let runtime_env_url = runtime_env_value(&runtime_env, "CODEX_MEMORYD_URL")
             .or_else(|| runtime_env_value(&runtime_env, "CODEX_MEMORYD_BASE_URL"));
 
+        // Keep an inherited bind available while resolving a partial host or
+        // port override. It supplies the unspecified component; the final
+        // bind is rebuilt below when either address component was overridden.
         let bind_candidate = bind_override
             .clone()
             .or_else(|| process_bind.clone())
@@ -193,7 +199,11 @@ impl RuntimeOptions {
             })
             .or_else(|| parsed_bind.as_ref().map(|(_, port)| *port))
             .unwrap_or(8787);
-        let bind = bind_candidate.unwrap_or_else(|| format!("{host}:{port}"));
+        let bind = if endpoint_address_overridden && bind_override.is_none() {
+            format!("{host}:{port}")
+        } else {
+            bind_candidate.unwrap_or_else(|| format!("{host}:{port}"))
+        };
         let db = db_override
             .or_else(|| env_path("CODEX_MEMORYD_DB"))
             .or_else(|| runtime_env_path(&runtime_env, "CODEX_MEMORYD_DB"))
@@ -336,6 +346,17 @@ pub fn init(opts: &RuntimeOptions, mode: InitMode) -> Result<RuntimeInitReport> 
         ensure_dir(&dir, &mut created, &mut reused)?;
     }
 
+    // Persist one stable database identity so a later `up` from another
+    // working directory cannot silently select a different relative path.
+    fs::create_dir_all(
+        opts.db
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".")),
+    )
+    .map_err(Error::from)?;
+    opts.db = resolve_database_path(&opts.db)?;
+
     let config_path = opts.home.join("config.toml");
     write_or_update(
         &config_path,
@@ -441,14 +462,11 @@ pub fn status(opts: &RuntimeOptions) -> RuntimeStatusReport {
     if opts.runtime == RuntimeKind::Container {
         return status_container(opts);
     }
+    let (process, pid) = native_process_state(opts);
     RuntimeStatusReport {
         runtime: runtime_name(opts.runtime).to_string(),
-        process: if running_pid(&opts.pid_file).is_some() {
-            "running".to_string()
-        } else {
-            "stopped".to_string()
-        },
-        pid: running_pid(&opts.pid_file),
+        process: process.to_string(),
+        pid,
         url: opts.url.clone(),
         bind: opts.bind.clone(),
         db: opts.db.display().to_string(),
@@ -458,6 +476,27 @@ pub fn status(opts: &RuntimeOptions) -> RuntimeStatusReport {
         } else {
             "unreachable".to_string()
         },
+    }
+}
+
+pub fn native_process_unverified(opts: &RuntimeOptions) -> bool {
+    native_process_state(opts).0 == "unverified"
+}
+
+/// Clear the launch identity before the managed server starts subprocesses.
+pub fn acknowledge_native_startup() -> Result<()> {
+    native_process::acknowledge_startup().map_err(Error::from)
+}
+
+fn native_process_state(opts: &RuntimeOptions) -> (&'static str, Option<u32>) {
+    match native_process::Paths::new(&opts.pid_file) {
+        Ok(paths) => match native_process::inspect(&paths) {
+            native_process::Inspection::Running(process) => ("running", Some(process.pid())),
+            native_process::Inspection::Stopped => ("stopped", None),
+            native_process::Inspection::Unverified(_) => ("unverified", None),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => ("stopped", None),
+        Err(_) => ("unverified", None),
     }
 }
 
@@ -555,19 +594,50 @@ fn http_request(method: &str, url: &str, body: Option<&str>) -> Result<String> {
 
 fn up_native(opts: &RuntimeOptions) -> Result<RuntimeStatusReport> {
     require_safe_bind(opts)?;
+    let mut opts = opts.clone();
     fs::create_dir_all(opts.log_file.parent().unwrap_or_else(|| Path::new(".")))
         .map_err(Error::from)?;
     fs::create_dir_all(opts.db.parent().unwrap_or_else(|| Path::new("."))).map_err(Error::from)?;
+    opts.db = resolve_database_path(&opts.db)?;
+    fs::create_dir_all(
+        opts.pid_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".")),
+    )
+    .map_err(Error::from)?;
+    let paths = native_process::Paths::new(&opts.pid_file).map_err(Error::from)?;
+    let _lock = native_process::lock(&paths).map_err(Error::from)?;
+    let already_running = match native_process::inspect(&paths) {
+        native_process::Inspection::Running(_) => true,
+        native_process::Inspection::Stopped => false,
+        native_process::Inspection::Unverified(reason) => {
+            return Err(unverified_pid_error(&opts.pid_file, &reason))
+        }
+    };
 
-    if running_pid(&opts.pid_file).is_none() {
-        ensure_bind_available(opts)?;
+    if !already_running {
+        native_process::preflight().map_err(|err| {
+            Error::storage(format!("safe native lifecycle is unavailable: {err}"))
+        })?;
+        let (_executable_handle, executable_path) = native_process::verified_binary(&opts.binary)
+            .map_err(|err| {
+            Error::storage(format!(
+                "cannot safely start {}: {err}",
+                opts.binary.display()
+            ))
+        })?;
+        ensure_bind_available(&opts)?;
+        native_process::clear(&paths).map_err(Error::from)?;
         let log = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&opts.log_file)
             .map_err(Error::from)?;
         let log_err = log.try_clone().map_err(Error::from)?;
-        let mut command = Command::new(&opts.binary);
+        let marker = uuid::Uuid::new_v4().to_string();
+        let (startup_ack, child_stdin) = native_process::startup_channel().map_err(Error::from)?;
+        let mut command = Command::new(executable_path);
         command
             .arg("serve")
             .env("CODEX_MEMORYD_DB", &opts.db)
@@ -575,7 +645,10 @@ fn up_native(opts: &RuntimeOptions) -> Result<RuntimeStatusReport> {
             .env("CODEX_MEMORYD_PROFILE", &opts.profile)
             .env("CODEX_MEMORYD_WORKSPACE", &opts.workspace)
             .env("CODEX_MEMORYD_LOG", &opts.log_level)
-            .stdin(Stdio::null())
+            .env(native_process::MARKER_ENV, &marker)
+            .env(native_process::STATE_PATH_ENV, paths.pid_path())
+            .env(native_process::ACK_ENV, "1")
+            .stdin(child_stdin)
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(log_err));
         #[cfg(unix)]
@@ -583,11 +656,27 @@ fn up_native(opts: &RuntimeOptions) -> Result<RuntimeStatusReport> {
         let child = command
             .spawn()
             .map_err(|e| Error::storage(format!("start {}: {e}", opts.binary.display())))?;
-        fs::write(&opts.pid_file, child.id().to_string()).map_err(Error::from)?;
+        let (process, identity) =
+            native_process::capture(&paths, child.id(), &marker).map_err(|err| {
+                Error::storage(format!(
+                    "started child pid {} could not be verified; no signal was sent. Inspect it and {} before retrying: {err}",
+                    child.id(), opts.log_file.display()
+                ))
+            })?;
+        if let Err(err) = native_process::wait_for_startup_ack(startup_ack, &marker, &process) {
+            let cleanup = process.terminate_and_wait();
+            return Err(Error::storage(format!("daemon did not establish safe process ownership: {err}; child cleanup: {cleanup:?}")));
+        }
+        if let Err(err) = native_process::write(&paths, child.id(), &identity) {
+            let cleanup = process.terminate_and_wait();
+            return Err(Error::storage(format!(
+                "could not persist process identity: {err}; child cleanup: {cleanup:?}"
+            )));
+        }
     }
 
-    wait_for_ready(opts, &opts.db.to_string_lossy())?;
-    Ok(status(opts))
+    wait_for_ready(&opts, &opts.db.to_string_lossy())?;
+    Ok(status(&opts))
 }
 
 fn up_container(opts: &RuntimeOptions) -> Result<RuntimeStatusReport> {
@@ -596,8 +685,21 @@ fn up_container(opts: &RuntimeOptions) -> Result<RuntimeStatusReport> {
     if !opts.codex_memories_dir.exists() {
         fs::create_dir_all(&opts.codex_memories_dir).map_err(Error::from)?;
     }
+    let database_parent = opts
+        .db
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(database_parent).map_err(Error::from)?;
+    let (database_parent, container_db_path) = container_database_mount(opts)?;
 
     if container_exists(&runtime, &opts.container_name)? {
+        ensure_container_database_mount(
+            &runtime,
+            &opts.container_name,
+            &database_parent,
+            &container_db_path,
+        )?;
         if !container_running(&runtime, &opts.container_name)? {
             ensure_bind_available(opts)?;
         }
@@ -620,7 +722,7 @@ fn up_container(opts: &RuntimeOptions) -> Result<RuntimeStatusReport> {
             "--publish".to_string(),
             format!("{}:{}:8787", opts.host, opts.port),
             "--volume".to_string(),
-            format!("{}:/data", opts.home.display()),
+            format!("{}:/data", database_parent.display()),
             "--volume".to_string(),
             format!(
                 "{}:/host-codex-memories:ro",
@@ -631,7 +733,7 @@ fn up_container(opts: &RuntimeOptions) -> Result<RuntimeStatusReport> {
             "--env".to_string(),
             "CODEX_MEMORYD_DECLARE_LOOPBACK_PUBLISH=1".to_string(),
             "--env".to_string(),
-            "CODEX_MEMORYD_DB=/data/memory.db".to_string(),
+            format!("CODEX_MEMORYD_DB={container_db_path}"),
             "--env".to_string(),
             format!("CODEX_MEMORYD_PROFILE={}", opts.profile),
             "--env".to_string(),
@@ -666,27 +768,272 @@ fn up_container(opts: &RuntimeOptions) -> Result<RuntimeStatusReport> {
         )?;
     }
 
-    wait_for_ready(opts, "/data/memory.db")?;
+    wait_for_ready(opts, &container_db_path)?;
     Ok(status_container(opts))
 }
 
-fn down_native(opts: &RuntimeOptions) -> Result<RuntimeStatusReport> {
-    let Some(pid) = running_pid(&opts.pid_file) else {
-        let _ = fs::remove_file(&opts.pid_file);
-        return Ok(status(opts));
+fn container_database_mount(opts: &RuntimeOptions) -> Result<(PathBuf, String)> {
+    let database = if opts.db.is_absolute() {
+        opts.db.clone()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| {
+                Error::invalid_request(format!(
+                    "cannot resolve relative container database path {}: {err}",
+                    opts.db.display()
+                ))
+            })?
+            .join(&opts.db)
     };
-    terminate_process(pid)
-        .map_err(|err| Error::storage(format!("failed to stop pid {pid}: {err}")))?;
-    for _ in 0..40 {
-        if running_pid(&opts.pid_file).is_none() {
-            let _ = fs::remove_file(&opts.pid_file);
-            return Ok(status(opts));
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    let filename = database
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+        .ok_or_else(|| {
+            Error::invalid_request(format!(
+                "container database path must name a UTF-8 file: {}",
+                database.display()
+            ))
+        })?;
+    if filename
+        .chars()
+        .any(|character| character.is_control() || character == ':')
+    {
+        return Err(Error::invalid_request(
+            "container database filename contains characters that cannot be represented safely in a Docker/Podman mount",
+        ));
     }
-    Err(Error::storage(format!(
-        "codex-memoryd did not stop cleanly pid={pid}"
-    )))
+    let configured_parent = database.parent().ok_or_else(|| {
+        Error::invalid_request(format!(
+            "container database path has no usable parent directory: {}",
+            database.display()
+        ))
+    })?;
+    let configured_metadata = fs::metadata(configured_parent).map_err(|err| {
+        Error::invalid_request(format!(
+            "container database parent directory is not usable: {} ({err})",
+            configured_parent.display()
+        ))
+    })?;
+    if !configured_metadata.is_dir() {
+        return Err(Error::invalid_request(format!(
+            "container database parent is not a directory: {}",
+            configured_parent.display()
+        )));
+    }
+    let configured_parent = fs::canonicalize(configured_parent).map_err(|err| {
+        Error::invalid_request(format!(
+            "container database parent cannot be resolved safely: {} ({err})",
+            database
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .display()
+        ))
+    })?;
+    let resolved_database = match fs::symlink_metadata(&database) {
+        Ok(_) => {
+            let resolved = fs::canonicalize(&database).map_err(|err| {
+                Error::invalid_request(format!(
+                    "container database cannot be resolved safely: {} ({err})",
+                    database.display()
+                ))
+            })?;
+            if !fs::metadata(&resolved).map_err(Error::from)?.is_file() {
+                return Err(Error::invalid_request(format!(
+                    "container database path is not a file: {}",
+                    database.display()
+                )));
+            }
+            resolved
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => configured_parent.join(filename),
+        Err(err) => {
+            return Err(Error::invalid_request(format!(
+                "container database path is not usable: {} ({err})",
+                database.display()
+            )))
+        }
+    };
+    let database_parent = resolved_database.parent().ok_or_else(|| {
+        Error::invalid_request(format!(
+            "container database path has no usable parent directory: {}",
+            resolved_database.display()
+        ))
+    })?;
+    let database_parent = fs::canonicalize(database_parent).map_err(|err| {
+        Error::invalid_request(format!(
+            "container database parent cannot be resolved safely: {} ({err})",
+            database_parent.display()
+        ))
+    })?;
+    if database_parent == Path::new("/") {
+        return Err(Error::invalid_request(
+            "container runtime refuses to mount the host root as the database parent; set CODEX_MEMORYD_DB inside a dedicated data directory",
+        ));
+    }
+    let database_parent_text = database_parent.to_str().ok_or_else(|| {
+        Error::invalid_request(
+            "container database parent is not valid UTF-8 and cannot be represented safely",
+        )
+    })?;
+    if database_parent_text.contains(':') || database_parent_text.chars().any(char::is_control) {
+        return Err(Error::invalid_request(format!(
+            "container database parent cannot be represented safely in a Docker/Podman volume mount: {database_parent_text}"
+        )));
+    }
+    let filename = resolved_database
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            Error::invalid_request(format!(
+                "container database filename is not valid UTF-8: {}",
+                resolved_database.display()
+            ))
+        })?;
+    if filename
+        .chars()
+        .any(|character| character.is_control() || character == ':')
+    {
+        return Err(Error::invalid_request(
+            "resolved container database filename contains characters that cannot be represented safely in a Docker/Podman mount",
+        ));
+    }
+    Ok((database_parent, format!("/data/{filename}")))
+}
+
+fn ensure_container_database_mount(
+    runtime: &str,
+    name: &str,
+    expected_parent: &Path,
+    expected_database_path: &str,
+) -> Result<()> {
+    let template = r#"{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}"#;
+    let output = Command::new(runtime)
+        .args(["container", "inspect", "--format", template, name])
+        .output()
+        .map_err(Error::from)?;
+    if !output.status.success() {
+        return Err(Error::storage(format!(
+            "could not verify the /data database mount for managed container {name}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let actual_source = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if actual_source.is_empty() {
+        return Err(Error::storage(format!(
+            "managed container {name} has no verifiable /data bind mount; refusing to start it"
+        )));
+    }
+    let actual_parent = fs::canonicalize(&actual_source).map_err(|err| {
+        Error::storage(format!(
+            "managed container {name} /data mount source cannot be resolved safely: {} ({err})",
+            actual_source
+        ))
+    })?;
+    if actual_parent != expected_parent {
+        return Err(Error::storage(format!(
+            "managed container {name} is mounted from {} at /data, but the configured database requires {}; refusing to start it because it would use the wrong database",
+            actual_parent.display(),
+            expected_parent.display()
+        )));
+    }
+
+    let template = r#"{{range .Config.Env}}{{println .}}{{end}}"#;
+    let output = Command::new(runtime)
+        .args(["container", "inspect", "--format", template, name])
+        .output()
+        .map_err(Error::from)?;
+    if !output.status.success() {
+        return Err(Error::storage(format!(
+            "could not verify CODEX_MEMORYD_DB for managed container {name}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let inspected_environment = String::from_utf8_lossy(&output.stdout);
+    let configured_databases = inspected_environment
+        .lines()
+        .filter_map(|line| line.strip_prefix("CODEX_MEMORYD_DB="))
+        .collect::<Vec<_>>();
+    if configured_databases.as_slice() != [expected_database_path] {
+        let actual = match configured_databases.as_slice() {
+            [] => "missing".to_string(),
+            [only] => (*only).to_string(),
+            _ => "multiple values".to_string(),
+        };
+        return Err(Error::storage(format!(
+            "managed container {name} has CODEX_MEMORYD_DB={actual}, but the configured database requires {expected_database_path}; refusing to start it because it would use the wrong database"
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_database_path(database: &Path) -> Result<PathBuf> {
+    let cwd = std::env::current_dir().map_err(Error::from)?;
+    resolve_database_path_from(database, &cwd)
+}
+
+fn resolve_database_path_from(database: &Path, cwd: &Path) -> Result<PathBuf> {
+    if database == Path::new(":memory:") {
+        return Ok(database.to_path_buf());
+    }
+    let database = if database.is_absolute() {
+        database.to_path_buf()
+    } else {
+        cwd.join(database)
+    };
+    let filename = database.file_name().ok_or_else(|| {
+        Error::invalid_request(format!(
+            "native database path has no filename: {}",
+            database.display()
+        ))
+    })?;
+    let parent = database
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let canonical_parent = fs::canonicalize(parent).map_err(|err| {
+        Error::invalid_request(format!(
+            "native database parent cannot be resolved safely: {} ({err})",
+            parent.display()
+        ))
+    })?;
+    match fs::canonicalize(&database) {
+        Ok(path) => Ok(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(canonical_parent.join(filename))
+        }
+        Err(err) => Err(Error::invalid_request(format!(
+            "native database path is not usable: {} ({err})",
+            database.display()
+        ))),
+    }
+}
+
+fn down_native(opts: &RuntimeOptions) -> Result<RuntimeStatusReport> {
+    let paths = match native_process::Paths::new(&opts.pid_file) {
+        Ok(paths) => paths,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(status(opts)),
+        Err(err) => return Err(Error::from(err)),
+    };
+    let _lock = native_process::lock(&paths).map_err(Error::from)?;
+    match native_process::inspect(&paths) {
+        native_process::Inspection::Stopped => {}
+        native_process::Inspection::Unverified(reason) => {
+            return Err(unverified_pid_error(&opts.pid_file, &reason))
+        }
+        native_process::Inspection::Running(process) => {
+            let pid = process.pid();
+            process.terminate_and_wait().map_err(|err| {
+                Error::storage(format!("failed to stop verified pid {pid}: {err}"))
+            })?;
+        }
+    }
+    native_process::clear(&paths).map_err(Error::from)?;
+    Ok(status(opts))
+}
+
+fn unverified_pid_error(path: &Path, reason: &str) -> Error {
+    Error::storage(format!("cannot verify native process in {} ({reason}); no signal was sent. Inspect the runtime and follow the safe recovery procedure in docs/getting-started.md", path.display()))
 }
 
 fn down_container(opts: &RuntimeOptions) -> Result<RuntimeStatusReport> {
@@ -852,7 +1199,9 @@ fn status_container(opts: &RuntimeOptions) -> RuntimeStatusReport {
         pid: None,
         url: opts.url.clone(),
         bind: format!("{}:{} -> container:8787", opts.host, opts.port),
-        db: format!("{}:/data/memory.db", opts.home.display()),
+        db: container_database_mount(opts)
+            .map(|(parent, path)| format!("{}:{path}", parent.display()))
+            .unwrap_or_else(|_| opts.db.display().to_string()),
         log_file: format!(
             "{} logs {}",
             container_runtime_name(opts),
@@ -860,66 +1209,6 @@ fn status_container(opts: &RuntimeOptions) -> RuntimeStatusReport {
         ),
         health: health.to_string(),
     }
-}
-
-fn running_pid(pid_file: &Path) -> Option<u32> {
-    let raw = fs::read_to_string(pid_file).ok()?;
-    let pid = raw.trim().parse::<u32>().ok()?;
-    process_exists(pid).then_some(pid)
-}
-
-#[cfg(unix)]
-fn process_exists(pid: u32) -> bool {
-    let Some(pid) = valid_pid(pid) else {
-        return false;
-    };
-    let result = unsafe { libc::kill(pid, 0) };
-    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(unix)]
-fn valid_pid(pid: u32) -> Option<libc::pid_t> {
-    let pid = libc::pid_t::try_from(pid).ok()?;
-    (pid > 0).then_some(pid)
-}
-
-#[cfg(not(unix))]
-fn process_exists(pid: u32) -> bool {
-    Command::new("kill")
-        .arg("-0")
-        .arg(pid.to_string())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
-
-#[cfg(unix)]
-fn terminate_process(pid: u32) -> std::io::Result<()> {
-    let pid = valid_pid(pid).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid process id")
-    })?;
-    let result = unsafe { libc::kill(pid, libc::SIGTERM) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(unix))]
-fn terminate_process(pid: u32) -> std::io::Result<()> {
-    Command::new("kill")
-        .arg(pid.to_string())
-        .stderr(Stdio::null())
-        .status()
-        .and_then(|status| {
-            if status.success() {
-                Ok(())
-            } else {
-                Err(std::io::Error::other("kill command failed"))
-            }
-        })
 }
 
 pub fn container_runtime(opts: &RuntimeOptions) -> Result<String> {
@@ -1297,9 +1586,11 @@ fn parse_loopback_url(url: &str) -> Result<ParsedUrl> {
 
 #[cfg(test)]
 mod managed_readiness_tests {
-    use super::managed_status_ready;
+    use super::{managed_status_ready, resolve_database_path_from};
     use crate::store::STORAGE_SCHEMA_VERSION;
     use serde_json::json;
+    use std::fs;
+    use std::path::Path;
 
     fn local_status() -> serde_json::Value {
         json!({"data": {
@@ -1502,6 +1793,37 @@ mod managed_readiness_tests {
         assert!(!ready(&local_status(), "other-profile", "synthetic-scope"));
         assert!(!ready(&local_status(), "personal", "other-workspace"));
     }
+
+    #[test]
+    fn relative_database_identity_is_bound_to_the_starting_working_directory() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let first_cwd = temp.path().join("first");
+        let second_cwd = temp.path().join("second");
+        fs::create_dir_all(first_cwd.join("data")).expect("first database directory");
+        fs::create_dir_all(second_cwd.join("data")).expect("second database directory");
+
+        let configured = Path::new("data/memory.db");
+        let first_path = resolve_database_path_from(configured, &first_cwd)
+            .expect("resolve first database identity");
+        let second_path = resolve_database_path_from(configured, &second_cwd)
+            .expect("resolve second database identity");
+        assert_ne!(first_path, second_path);
+
+        let mut status = local_status();
+        status["data"]["storage"]["path"] = json!(first_path.display().to_string());
+        assert!(managed_status_ready(
+            &status,
+            "personal",
+            "synthetic-scope",
+            &first_path.display().to_string()
+        ));
+        assert!(!managed_status_ready(
+            &status,
+            "personal",
+            "synthetic-scope",
+            &second_path.display().to_string()
+        ));
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1575,12 +1897,49 @@ mod container_readiness_regressions {
         (format!("http://{address}"), stop, server)
     }
 
-    fn fake_container_runtime(path: &std::path::Path) {
+    fn fake_container_runtime(
+        path: &std::path::Path,
+        invocation_log: &std::path::Path,
+        state_file: &std::path::Path,
+        mounted_data_source: &std::path::Path,
+        container_database_path: &str,
+        existing_database_path: Option<&str>,
+        initial_existing_container: bool,
+    ) {
+        let mount_source_file = path.with_extension("mount-source");
+        let database_env_file = path.with_extension("database-env");
         fs::write(
             path,
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\nif [ \"$1\" = \"container\" ] && [ \"$2\" = \"inspect\" ]; then if [ \"$3\" = \"--format\" ]; then printf true; fi; exit 0; fi\nif [ \"$1\" = \"start\" ]; then exit 0; fi\nexit 1\n",
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\nprintf '%s\\n' \"$*\" >> '{}';\nif [ \"$1\" = \"container\" ] && [ \"$2\" = \"inspect\" ]; then if [ -f '{}' ]; then if [ \"$3\" = \"--format\" ]; then case \"$4\" in *State.Running*) printf true ;; *Mounts*) cat '{}' ;; *Config.Env*) cat '{}' ;; esac; fi; exit 0; fi; exit 1; fi\nif [ \"$1\" = \"run\" ]; then printf '%s' '{}' > '{}'; printf 'CODEX_MEMORYD_DB=%s\\n' '{}' > '{}'; touch '{}'; exit 0; fi\nif [ \"$1\" = \"start\" ]; then exit 0; fi\nexit 1\n",
+                invocation_log.display(),
+                state_file.display(),
+                mount_source_file.display(),
+                database_env_file.display(),
+                mounted_data_source.display(),
+                mount_source_file.display(),
+                container_database_path,
+                database_env_file.display(),
+                state_file.display()
+            ),
         )
         .unwrap();
+        if initial_existing_container {
+            fs::write(
+                &mount_source_file,
+                mounted_data_source.as_os_str().to_string_lossy().as_bytes(),
+            )
+            .unwrap();
+            fs::write(
+                &database_env_file,
+                format!(
+                    "CODEX_MEMORYD_DB={}\n",
+                    existing_database_path.unwrap_or(container_database_path)
+                ),
+            )
+            .unwrap();
+            fs::write(state_file, "existing").unwrap();
+        }
         let mut permissions = fs::metadata(path).unwrap().permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(path, permissions).unwrap();
@@ -1588,13 +1947,39 @@ mod container_readiness_regressions {
 
     fn run_managed_container_up(
         status_path: &str,
-    ) -> crate::error::Result<super::RuntimeStatusReport> {
+        db_relative_path: &str,
+        existing_mount_relative_path: Option<&str>,
+        existing_database_path: Option<&str>,
+    ) -> (
+        crate::error::Result<super::RuntimeStatusReport>,
+        String,
+        String,
+    ) {
         let temp = tempfile::tempdir().unwrap();
         let runtime = temp.path().join("fake-container-runtime");
-        fake_container_runtime(&runtime);
+        let invocation_log = temp.path().join("container-runtime.log");
+        let state_file = temp.path().join("container-created");
+        let db = temp.path().join(db_relative_path);
+        let database_parent = db.parent().unwrap().to_string_lossy().into_owned();
+        let container_database_path =
+            format!("/data/{}", db.file_name().unwrap().to_string_lossy());
+        let mounted_source = existing_mount_relative_path
+            .map(|path| temp.path().join(path))
+            .unwrap_or_else(|| PathBuf::from(&database_parent));
+        if existing_mount_relative_path.is_some() {
+            fs::create_dir_all(&mounted_source).unwrap();
+        }
+        fake_container_runtime(
+            &runtime,
+            &invocation_log,
+            &state_file,
+            &mounted_source,
+            &container_database_path,
+            existing_database_path,
+            existing_mount_relative_path.is_some(),
+        );
         let (url, stop, server) = status_server(container_status(status_path));
-        let address = url.strip_prefix("http://").unwrap();
-        let port = address.rsplit_once(':').unwrap().1.parse().unwrap();
+        let port = 0;
         let options = RuntimeOptions {
             runtime: RuntimeKind::Container,
             home: temp.path().join("runtime-home"),
@@ -1602,7 +1987,7 @@ mod container_readiness_regressions {
             host: "127.0.0.1".into(),
             port,
             bind: format!("127.0.0.1:{port}"),
-            db: PathBuf::from("/tmp/host-memory.db"),
+            db,
             pid_file: temp.path().join("unused.pid"),
             log_file: temp.path().join("unused.log"),
             profile: "personal".into(),
@@ -1622,25 +2007,94 @@ mod container_readiness_regressions {
         let result = up(&options);
         stop.store(true, Ordering::Relaxed);
         server.join().unwrap();
-        result
+        let invocations = fs::read_to_string(invocation_log).unwrap_or_default();
+        (result, invocations, database_parent)
     }
 
     #[test]
     fn up_accepts_healthy_container_status_at_container_database_path() {
-        let result = run_managed_container_up("/data/memory.db");
+        let (result, invocations, database_parent) =
+            run_managed_container_up("/data/memory.db", "runtime-home/memory.db", None, None);
         assert!(
             result.is_ok(),
             "managed container startup failed: {result:?}"
         );
         assert_eq!(result.unwrap().health, "ok");
+        assert!(invocations.contains(&format!("--volume {database_parent}:/data")));
+        assert!(invocations.contains("CODEX_MEMORYD_DB=/data/memory.db"));
     }
 
     #[test]
     fn up_rejects_container_status_for_wrong_database_path() {
-        let result = run_managed_container_up("/data/wrong.db");
+        let (result, _, _) =
+            run_managed_container_up("/data/wrong.db", "runtime-home/memory.db", None, None);
         let error = result.expect_err("wrong managed-container storage path must fail readiness");
         assert!(error
             .message
             .contains("core readiness requirements are not met"));
+    }
+
+    #[test]
+    fn up_mounts_and_verifies_the_configured_custom_database() {
+        let (result, invocations, database_parent) = run_managed_container_up(
+            "/data/custom.sqlite",
+            "custom-store/custom.sqlite",
+            None,
+            None,
+        );
+        assert!(
+            result.is_ok(),
+            "managed container startup failed for configured database: {result:?}"
+        );
+        assert!(invocations.contains(&format!("--volume {database_parent}:/data")));
+        assert!(invocations.contains("CODEX_MEMORYD_DB=/data/custom.sqlite"));
+    }
+
+    #[test]
+    fn up_rejects_an_existing_container_with_a_stale_database_mount() {
+        let (result, invocations, database_parent) = run_managed_container_up(
+            "/data/memory.db",
+            "new-store/memory.db",
+            Some("old-store"),
+            None,
+        );
+        let error = result.expect_err("old container must not start with a different DB mount");
+        assert!(error.message.contains("mounted from"), "{error:?}");
+        assert!(error.message.contains(&database_parent), "{error:?}");
+        assert!(!invocations.contains("start synthetic-memoryd"));
+        assert!(!invocations.contains("run -d"));
+    }
+
+    #[test]
+    fn up_reuses_an_existing_container_with_the_configured_database_mount() {
+        let (result, invocations, _database_parent) = run_managed_container_up(
+            "/data/memory.db",
+            "runtime-home/memory.db",
+            Some("runtime-home"),
+            None,
+        );
+        assert!(
+            result.is_ok(),
+            "matching managed container should be reusable: {result:?}"
+        );
+        assert!(invocations.contains("container inspect --format"));
+        assert!(invocations.contains("start synthetic-memoryd"));
+        assert!(!invocations.contains("run -d"));
+    }
+
+    #[test]
+    fn up_rejects_an_existing_container_with_a_stale_database_filename() {
+        let (result, invocations, _) = run_managed_container_up(
+            "/data/old.db",
+            "runtime-home/new.db",
+            Some("runtime-home"),
+            Some("/data/old.db"),
+        );
+        let error = result.expect_err("existing container must not start with a stale DB filename");
+        assert!(error.message.contains("CODEX_MEMORYD_DB"), "{error:?}");
+        assert!(error.message.contains("/data/new.db"), "{error:?}");
+        assert!(error.message.contains("/data/old.db"), "{error:?}");
+        assert!(!invocations.contains("start synthetic-memoryd"));
+        assert!(!invocations.contains("run -d"));
     }
 }

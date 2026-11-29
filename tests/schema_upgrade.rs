@@ -16,10 +16,10 @@
 
 use std::path::Path;
 
-use codex_memoryd::store::Store;
-use codex_memoryd::store::STORAGE_SCHEMA_VERSION;
+use codex_memoryd::store::{DreamRunRecord, Store, STORAGE_SCHEMA_VERSION};
 use rusqlite::params;
 use rusqlite::Connection;
+use serde_json::json;
 use tempfile::TempDir;
 
 /// Historical `memory_records` shape as it existed at schema v1 — before the
@@ -171,6 +171,120 @@ fn seed_v7_schema(conn: &Connection) {
     .expect("seed v7 schema version");
 }
 
+/// Build the final schema shape produced by the v0.1.0 tag (storage v13).
+/// The tag contains migrations 0001 through 0013; their checked-in SQL is
+/// unchanged in this checkout. The ALTERs mirror v0.1.0's ensure_* backfills.
+fn seed_v13_schema(conn: &Connection) {
+    conn.execute_batch(include_str!("../migrations/0001_init.sql"))
+        .expect("seed v13 base schema");
+    conn.execute_batch(
+        "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO schema_meta(key, value) VALUES ('schema_version', '13');",
+    )
+    .expect("seed v13 version marker");
+    add_column_if_missing(conn, "memory_records", "subject_id", "TEXT");
+    add_column_if_missing(conn, "memory_records", "episode_id", "TEXT");
+    conn.execute_batch(include_str!("../migrations/0003_dream_runs.sql"))
+        .expect("seed v3 dream schema");
+    conn.execute_batch(include_str!("../migrations/0004_evidence_ledger.sql"))
+        .expect("seed v3 evidence schema");
+    conn.execute_batch(include_str!("../migrations/0005_subjects_episodes.sql"))
+        .expect("seed v4 subject/episode schema");
+    conn.execute_batch(include_str!("../migrations/0006_trust_quarantine.sql"))
+        .expect("seed v5 trust marker");
+    for (table, name, kind) in [
+        (
+            "memory_records",
+            "trust_state",
+            "TEXT NOT NULL DEFAULT 'trusted'",
+        ),
+        ("memory_records", "trust_score", "REAL NOT NULL DEFAULT 1.0"),
+        ("memory_records", "quarantine_reason", "TEXT"),
+        ("memory_records", "quarantined_at", "TEXT"),
+        ("memory_records", "promoted_at", "TEXT"),
+        (
+            "evidence_ledger",
+            "trust_state",
+            "TEXT NOT NULL DEFAULT 'trusted'",
+        ),
+        (
+            "evidence_ledger",
+            "trust_score",
+            "REAL NOT NULL DEFAULT 1.0",
+        ),
+        ("evidence_ledger", "quarantine_reason", "TEXT"),
+        ("evidence_ledger", "quarantined_at", "TEXT"),
+        ("evidence_ledger", "promoted_at", "TEXT"),
+    ] {
+        add_column_if_missing(conn, table, name, kind);
+    }
+    conn.execute_batch(include_str!("../migrations/0007_procedures.sql"))
+        .expect("seed v6 procedures");
+    conn.execute_batch(include_str!("../migrations/0008_procedure_lifecycle.sql"))
+        .expect("seed v7 procedure lifecycle marker");
+    for (name, kind) in [
+        ("version", "INTEGER NOT NULL DEFAULT 1"),
+        ("first_seen", "TEXT"),
+        ("last_validated", "TEXT"),
+        ("superseded_by", "TEXT"),
+        ("counter_evidence_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("negative_examples", "TEXT NOT NULL DEFAULT '[]'"),
+    ] {
+        add_column_if_missing(conn, "procedures", name, kind);
+    }
+    conn.execute_batch(include_str!("../migrations/0009_semantic_relations.sql"))
+        .expect("seed v8 semantic relations");
+    conn.execute_batch(include_str!("../migrations/0010_temporal_records.sql"))
+        .expect("seed v9 temporal schema");
+    for (name, kind) in [
+        ("valid_from", "TEXT"),
+        ("valid_until", "TEXT"),
+        ("observed_at", "TEXT"),
+        ("invalidated_at", "TEXT"),
+        ("superseded_by", "TEXT"),
+        ("historical_reason", "TEXT"),
+        ("temporal_state", "TEXT NOT NULL DEFAULT 'current'"),
+    ] {
+        add_column_if_missing(conn, "memory_records", name, kind);
+    }
+    conn.execute_batch(include_str!("../migrations/0011_dream_jobs.sql"))
+        .expect("seed v10 dream jobs");
+    conn.execute_batch(include_str!("../migrations/0012_portable_bundles.sql"))
+        .expect("seed v11 portable bundles");
+    conn.execute_batch(include_str!(
+        "../migrations/0013_consolidation_proposals.sql"
+    ))
+    .expect("seed v12 consolidation proposals");
+    add_column_if_missing(
+        conn,
+        "consolidation_proposals",
+        "applied_record_ids_json",
+        "TEXT",
+    );
+    conn.execute(
+        "INSERT INTO instance_metadata(singleton_key, instance_id, created_at)
+         VALUES ('default', 'synthetic-v0.1.0-instance', ?1)",
+        [now()],
+    )
+    .expect("seed v13 instance identity");
+    conn.execute_batch(include_str!("../migrations/0002_fts.sql"))
+        .expect("seed v13 FTS schema");
+}
+
+fn add_column_if_missing(conn: &Connection, table: &str, name: &str, kind: &str) {
+    let columns = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .expect("inspect old table")
+        .query_map([], |row| row.get::<_, String>(1))
+        .expect("read old table columns")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("collect old table columns");
+    if !columns.iter().any(|column| column == name) {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {kind};"))
+            .expect("apply v0.1.0 column backfill");
+    }
+}
+
 fn seed_v7_procedure(conn: &Connection, id: &str, subject_id: &str) {
     conn.execute(
         "INSERT INTO procedures(
@@ -224,6 +338,27 @@ fn upgrades_v1_database_and_backfills_columns() {
 
     // Records preserved.
     assert_eq!(store.count_records().unwrap(), 2, "v1 records preserved");
+
+    let mutation_state = store
+        .transaction(|tx| {
+            let record_sequence: i64 = tx.query_row(
+                "SELECT active_memory_mutation_sequence FROM memory_records WHERE id = 'mem_1'",
+                [],
+                |row| row.get(0),
+            )?;
+            let sequence: i64 = tx.query_row(
+                "SELECT sequence FROM active_memory_mutation_counter WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok((record_sequence, sequence))
+        })
+        .expect("scheduler mutation frontier migration");
+    assert_eq!(
+        mutation_state,
+        (0, 0),
+        "legacy memory rows are baseline data"
+    );
 
     // The read path needs the back-filled columns (subject_id, episode_id,
     // trust_state, ...). If `ensure_*` did not run, this query errors.
@@ -433,6 +568,134 @@ fn upgrades_v7_database_preserves_legacy_records_and_creates_semantic_tables() {
 }
 
 #[test]
+fn scheduler_rowid_upgrade_preserves_saved_cursor_highwater() {
+    let temp = TempDir::new().expect("temporary directory");
+    let db_path = temp.path().join("scheduler-rowid-upgrade.db");
+    let store = Store::open(&db_path).expect("initial store");
+    store
+        .record_dream_run(&DreamRunRecord {
+            run_id: "legacy-scheduler-cursor".into(),
+            profile_id: "personal".into(),
+            workspace_id: "workspace".into(),
+            mode: "preview".into(),
+            kind: "scheduled".into(),
+            status: "ok".into(),
+            started_at: "2030-01-01T00:00:00Z".into(),
+            watermark_after: Some(format!(
+                "dream-cursor-v1:{}",
+                json!({
+                    "upper_rowids": {
+                        "visible_turns": 80,
+                        "conclusions": 81,
+                        "checkpoints": 82,
+                        "imported_memories": 83,
+                        "active_memory_records": 84,
+                        "active_memory_mutation_sequence": 9000
+                    },
+                    "active_memory_records": {
+                        "timestamp": "2029-12-31T23:59:59Z",
+                        "id": "old-position",
+                        "rowid": 97
+                    }
+                })
+            )),
+            ..DreamRunRecord::default()
+        })
+        .expect("store legacy rowid cursor");
+    store
+        .transaction(|tx| {
+            tx.execute_batch(
+                "DROP TRIGGER visible_turns_scheduler_rowid_insert;
+                 DROP TRIGGER visible_turns_scheduler_rowid_delete;
+                 DROP TRIGGER conclusions_scheduler_rowid_insert;
+                 DROP TRIGGER conclusions_scheduler_rowid_delete;
+                 DROP TRIGGER checkpoints_scheduler_rowid_insert;
+                 DROP TRIGGER checkpoints_scheduler_rowid_delete;
+                 DROP TRIGGER memory_sources_scheduler_rowid_insert;
+                 DROP TRIGGER memory_sources_scheduler_rowid_delete;
+                 DROP TRIGGER memory_records_scheduler_rowid_insert;
+                 DROP TRIGGER memory_records_scheduler_rowid_delete;
+                 DROP TABLE scheduler_source_rowids;
+                 DROP TABLE scheduler_source_rowid_counter;
+                 DELETE FROM schema_meta WHERE key = 'scheduler_source_rowids_migrated';",
+            )?;
+            Ok(())
+        })
+        .expect("simulate a pre-rowid-frontier schema");
+    drop(store);
+
+    let upgraded = Store::open(&db_path).expect("reopen through scheduler rowid migration");
+    upgraded
+        .transaction(|tx| {
+            tx.execute(
+                "INSERT INTO visible_turns(id, session_id, actor, content, created_at)
+                 VALUES ('new-after-upgrade', 'synthetic-session', 'user', 'synthetic', ?1)",
+                params!["2029-12-31T23:59:30Z"],
+            )?;
+            Ok(())
+        })
+        .expect("insert synthetic row after migration");
+    let scheduler_rowid = upgraded
+        .transaction(|tx| {
+            tx.query_row(
+                "SELECT scheduler_rowid FROM scheduler_source_rowids
+                 WHERE stream = 'visible_turns' AND source_key = 'new-after-upgrade'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("read upgraded scheduler rowid");
+    assert!(
+        scheduler_rowid > 97,
+        "new rows must sort after every rowid saved in a pre-migration cursor"
+    );
+
+    let counter_before_reopen = upgraded
+        .transaction(|tx| {
+            tx.query_row(
+                "SELECT sequence FROM scheduler_source_rowid_counter WHERE singleton = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("read scheduler rowid counter before reopen");
+    upgraded
+        .transaction(|tx| {
+            tx.execute(
+                "UPDATE dream_runs SET watermark_after = ?1 WHERE run_id = ?2",
+                params![
+                    format!(
+                        "dream-cursor-v1:{}",
+                        json!({"upper_rowids": {"visible_turns": 100_000}})
+                    ),
+                    "legacy-scheduler-cursor"
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("seed a later synthetic cursor");
+    drop(upgraded);
+
+    let reopened = Store::open(&db_path).expect("reopen migrated database");
+    let counter_after_reopen = reopened
+        .transaction(|tx| {
+            tx.query_row(
+                "SELECT sequence FROM scheduler_source_rowid_counter WHERE singleton = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("read scheduler rowid counter after reopen");
+    assert_eq!(
+        counter_after_reopen, counter_before_reopen,
+        "an ordinary reopen must not rescan and reseed historical scheduler cursors"
+    );
+}
+
+#[test]
 fn reopening_current_database_is_idempotent() {
     // Opening an already-current DB twice must not change counts or version.
     let dir = TempDir::new().unwrap();
@@ -478,4 +741,132 @@ fn upgrades_legacy_records_default_temporal_columns() {
     assert!(rec.invalidated_at.is_none());
     assert!(rec.superseded_by.is_none());
     assert!(rec.historical_reason.is_none());
+}
+
+fn schema_table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )
+    .expect("inspect schema table")
+}
+
+#[test]
+fn upgrades_v0_1_0_schema_v13_to_v16_preserving_rows_across_reopen() {
+    let dir = TempDir::new().expect("temporary directory");
+    let path = build_old_db(&dir, "v0.1.0-v13.db", |conn| {
+        seed_v13_schema(conn);
+        conn.execute(
+            "INSERT INTO memory_records(
+                id, profile_id, workspace_id, scope, type, content, sensitivity,
+                portability, confidence, content_hash, created_at, updated_at
+             ) VALUES (
+                'v13-memory', 'personal', 'synthetic-v13', 'workspace', 'preference',
+                'Synthetic v0.1.0 memory survives upgrade.', 'personal', 'portable',
+                0.9, 'v13-memory-hash', ?1, ?1
+             )",
+            [now()],
+        )
+        .expect("seed v13 memory record");
+        conn.execute(
+            "INSERT INTO conclusions(id, profile_id, workspace_id, target, content, created_at)
+             VALUES ('v13-conclusion', 'personal', 'synthetic-v13', 'user',
+                     'Synthetic v0.1.0 conclusion survives upgrade.', ?1)",
+            [now()],
+        )
+        .expect("seed v13 conclusion");
+        conn.execute(
+            "INSERT INTO checkpoints(id, profile_id, workspace_id, summary, created_at)
+             VALUES ('v13-checkpoint', 'personal', 'synthetic-v13',
+                     'Synthetic v0.1.0 checkpoint survives upgrade.', ?1)",
+            [now()],
+        )
+        .expect("seed v13 checkpoint");
+
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read seeded schema version");
+        assert_eq!(version, "13");
+        for table in [
+            "active_memory_mutation_counter",
+            "scheduler_source_rowid_counter",
+            "scheduler_source_rowids",
+            "native_write_receipts",
+            "consolidation_review_snapshots",
+        ] {
+            assert!(!schema_table_exists(conn, table), "{table} is not in v13");
+        }
+    });
+
+    let store = Store::open(&path).expect("upgrade synthetic v0.1.0 database");
+    let report = store.schema_report().expect("read upgraded schema report");
+    assert_eq!(report.expected_version, 16);
+    assert_eq!(report.recorded_version, Some(16));
+    assert!(report.up_to_date);
+    assert_eq!(store.instance_id().unwrap(), "synthetic-v0.1.0-instance");
+    assert_eq!(store.count_records().unwrap(), 1);
+    assert_eq!(
+        store.get_record("v13-memory").unwrap().unwrap().content,
+        "Synthetic v0.1.0 memory survives upgrade."
+    );
+    for (table, expected_rows) in [("conclusions", 1), ("checkpoints", 1)] {
+        assert_eq!(
+            report
+                .tables
+                .iter()
+                .find(|count| count.table == table)
+                .expect("durable table is reported")
+                .rows,
+            expected_rows
+        );
+    }
+    for table in [
+        "active_memory_mutation_counter",
+        "scheduler_source_rowid_counter",
+        "scheduler_source_rowids",
+        "native_write_receipts",
+        "consolidation_review_snapshots",
+    ] {
+        let exists: bool = store
+            .transaction(|tx| {
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("inspect upgraded table");
+        assert!(exists, "upgraded database includes {table}");
+    }
+    drop(store);
+
+    let reopened = Store::open(&path).expect("reopen upgraded synthetic database");
+    let reopened_report = reopened
+        .schema_report()
+        .expect("read reopened schema report");
+    assert_eq!(reopened_report.recorded_version, Some(16));
+    assert!(reopened_report.up_to_date);
+    assert_eq!(reopened.instance_id().unwrap(), "synthetic-v0.1.0-instance");
+    assert_eq!(reopened.count_records().unwrap(), 1);
+    for (table, expected_rows) in [("conclusions", 1), ("checkpoints", 1)] {
+        assert_eq!(
+            reopened_report
+                .tables
+                .iter()
+                .find(|count| count.table == table)
+                .expect("durable table remains reported after reopen")
+                .rows,
+            expected_rows
+        );
+    }
+    assert_eq!(
+        reopened.get_record("v13-memory").unwrap().unwrap().content,
+        "Synthetic v0.1.0 memory survives upgrade."
+    );
 }

@@ -135,7 +135,7 @@ fn repo_remote_with_credentials_is_rejected_and_not_persisted() {
 }
 
 #[test]
-fn checkpoint_memory_record_upsert_errors_are_not_swallowed() {
+fn checkpoint_memory_record_upsert_error_rolls_back_event_and_ledger() {
     let (svc, _tmp, db_path) = temp_service();
     let conn = Connection::open(&db_path).expect("open sqlite");
     conn.execute("DROP TABLE memory_records", [])
@@ -160,7 +160,8 @@ fn checkpoint_memory_record_upsert_errors_are_not_swallowed() {
         .expect_err("upsert failures must surface to the caller");
 
     assert_eq!(err.code, ErrorCode::StorageUnavailable);
-    assert_eq!(count_rows(&db_path, "checkpoints"), 1);
+    assert_eq!(count_rows(&db_path, "checkpoints"), 0);
+    assert_eq!(count_rows(&db_path, "evidence_ledger"), 0);
 }
 
 #[test]

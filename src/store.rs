@@ -5,8 +5,8 @@
 //! The store is intentionally free of policy logic: callers (ingest, server)
 //! screen content via [`crate::policy`] before persisting.
 
-use std::collections::BTreeSet;
 use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -22,7 +22,9 @@ use time::Duration;
 use time::OffsetDateTime;
 
 use crate::consolidation::{
-    ConsolidationBatch, ConsolidationCandidate, ConsolidationDecision, ConsolidationOperation,
+    ConsolidationBatch, ConsolidationCandidate, ConsolidationDecision, ConsolidationMode,
+    ConsolidationOperation, ConsolidationPolicy, ConsolidationReviewAction,
+    ConsolidationReviewAuthorization, ConsolidationReviewProposal, ConsolidationReviewSnapshot,
 };
 use crate::domain::Checkpoint;
 use crate::domain::Conclusion;
@@ -49,7 +51,12 @@ use crate::ids;
 use crate::protocol::DreamJobBudget;
 use crate::protocol::DreamJobProvider;
 
-pub const STORAGE_SCHEMA_VERSION: i64 = 13;
+pub(crate) struct NativeWriteOperation<'a> {
+    pub(crate) principal: &'a str,
+    pub(crate) id: &'a str,
+}
+
+pub const STORAGE_SCHEMA_VERSION: i64 = 16;
 
 const MIGRATION_INIT: &str = include_str!("../migrations/0001_init.sql");
 const MIGRATION_FTS: &str = include_str!("../migrations/0002_fts.sql");
@@ -67,6 +74,13 @@ const MIGRATION_DREAM_JOBS: &str = include_str!("../migrations/0011_dream_jobs.s
 const MIGRATION_PORTABLE_BUNDLES: &str = include_str!("../migrations/0012_portable_bundles.sql");
 const MIGRATION_CONSOLIDATION_PROPOSALS: &str =
     include_str!("../migrations/0013_consolidation_proposals.sql");
+const MIGRATION_SCHEDULER_MUTATION_FRONTIER: &str =
+    include_str!("../migrations/0014_scheduler_mutation_frontier.sql");
+const MIGRATION_SCHEDULER_NONREUSABLE_SOURCE_ROWIDS: &str =
+    include_str!("../migrations/0015_scheduler_nonreusable_source_rowids.sql");
+const MIGRATION_REVIEWED_LIFECYCLE: &str =
+    include_str!("../migrations/0016_reviewed_lifecycle.sql");
+const SCHEDULER_SOURCE_ROWIDS_MIGRATION_KEY: &str = "scheduler_source_rowids_migrated";
 
 type SqlitePool = Pool<SqliteConnectionManager>;
 
@@ -442,6 +456,7 @@ fn enforce_consolidation_budget(
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+    review_approval_public_key: Option<String>,
     fts_enabled: bool,
     path: PathBuf,
     degraded_reasons: Vec<String>,
@@ -475,6 +490,10 @@ pub struct StorageBackendInfo {
     pub backup_supported: bool,
     pub sync_supported: bool,
     pub degraded_reasons: Vec<String>,
+}
+
+fn review_stale(reason: &str) -> Error {
+    Error::new(ErrorCode::BundlePlanStale, reason)
 }
 
 impl Store {
@@ -533,12 +552,33 @@ impl Store {
 
         let mut store = Store {
             pool,
+            review_approval_public_key: None,
             fts_enabled: false,
             path,
             degraded_reasons: Vec::new(),
         };
         store.migrate()?;
         Ok(store)
+    }
+
+    pub(crate) fn with_review_approval_key(mut self, public_key: Option<String>) -> Self {
+        if public_key.is_some() {
+            self.review_approval_public_key = public_key;
+        }
+        self
+    }
+
+    pub(crate) fn owner_approval_required(&self) -> bool {
+        self.review_approval_public_key.is_some()
+    }
+
+    pub(crate) fn require_unsigned_dream_allowed(&self) -> Result<()> {
+        if self.owner_approval_required() {
+            return Err(Error::policy(
+                "Dreamer mutations require proposal-bound owner approval",
+            ));
+        }
+        Ok(())
     }
 
     fn conn(&self) -> Result<r2d2::PooledConnection<SqliteConnectionManager>> {
@@ -570,6 +610,57 @@ impl Store {
         let value = operation(&tx)?;
         tx.commit()?;
         Ok(value)
+    }
+
+    pub(crate) fn native_write<T: serde::Serialize + serde::de::DeserializeOwned>(
+        &self,
+        operation: Option<&NativeWriteOperation<'_>>,
+        kind: &str,
+        scope: (&str, &str, Option<&str>),
+        request: &impl serde::Serialize,
+        write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
+    ) -> Result<(T, bool)> {
+        let Some(operation) = operation else {
+            return self.transaction_immediate(write).map(|value| (value, true));
+        };
+        // The typed request normalizes structural defaults. JSON object keys
+        // are sorted, including nested request metadata.
+        let digest = ids::sha256_hex(&serde_json::to_vec(&serde_json::to_value(request)?)?);
+        let (profile, workspace, repo) = scope;
+        let operation_id = ids::sha256_hex(operation.id.as_bytes());
+        let key = params![
+            operation.principal,
+            kind,
+            profile,
+            workspace,
+            repo.unwrap_or(""),
+            operation_id
+        ];
+        self.transaction_immediate(|tx| {
+            let existing: Option<(String, String)> = tx.query_row(
+                "SELECT request_digest, receipt_json FROM native_write_receipts
+                 WHERE principal = ?1 AND operation = ?2 AND profile_id = ?3
+                   AND workspace_id = ?4 AND repo_key = ?5 AND operation_id = ?6",
+                key,
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?;
+            if let Some((stored_digest, receipt)) = existing {
+                if stored_digest != digest {
+                    return Err(Error::new(ErrorCode::OperationConflict,
+                        "operation ID already has a different request"));
+                }
+                return Ok((serde_json::from_str(&receipt)?, false));
+            }
+            let receipt = write(tx)?;
+            tx.execute(
+                "INSERT INTO native_write_receipts
+                 (principal, operation, profile_id, workspace_id, repo_key, operation_id, request_digest, receipt_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![operation.principal, kind, profile, workspace, repo.unwrap_or(""), operation_id,
+                    digest, serde_json::to_string(&receipt)?],
+            )?;
+            Ok((receipt, true))
+        })
     }
 
     /// Persist an immutable consolidation proposal before any application.
@@ -860,26 +951,30 @@ impl Store {
 
             let mut proposals = tx
                 .prepare(
-                    "SELECT batch_id, batch_json, status
-                     FROM consolidation_proposals",
+                    "SELECT p.batch_id, p.batch_json, p.status,
+                        EXISTS(SELECT 1 FROM json_each(r.snapshot_json, '$.source_revisions')
+                               WHERE key = ?1)
+                     FROM consolidation_proposals p
+                     LEFT JOIN consolidation_review_snapshots r USING(batch_id)",
                 )?
-                .query_map([], |row| {
+                .query_map([&source_id], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, bool>(3)?,
                     ))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            for (batch_id, batch_json, status) in proposals.drain(..) {
+            for (batch_id, batch_json, status, in_review_snapshot) in proposals.drain(..) {
                 let batch: ConsolidationBatch = serde_json::from_str(&batch_json)?;
                 if batch.profile == profile_id
                     && batch.workspace == workspace_id
                     && status != "reverted"
-                    && batch
-                        .candidates
-                        .iter()
-                        .any(|candidate| candidate.source_ids.iter().any(|id| id == &source_id))
+                    && (in_review_snapshot
+                        || batch.candidates.iter().any(|candidate| {
+                            candidate.source_ids.iter().any(|id| id == &source_id)
+                        }))
                 {
                     tx.execute(
                         "UPDATE consolidation_proposals
@@ -898,6 +993,289 @@ impl Store {
         })
     }
 
+    pub(crate) fn consolidation_review_generation(&self) -> Result<i64> {
+        Self::consolidation_review_generation_on(&*self.conn()?)
+    }
+
+    fn consolidation_review_generation_on(conn: &rusqlite::Connection) -> Result<i64> {
+        Ok(conn.query_row(
+            "SELECT generation FROM consolidation_review_generation WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn persist_consolidation_review(
+        &self,
+        mut batch: ConsolidationBatch,
+        mut decisions: Vec<ConsolidationDecision>,
+        policy: ConsolidationPolicy,
+        principal: &str,
+        generation: i64,
+        candidate_evidence: BTreeMap<String, BTreeSet<String>>,
+    ) -> Result<ConsolidationReviewProposal> {
+        batch.validate().map_err(Error::invalid_request)?;
+        enforce_consolidation_budget(&batch, &policy)?;
+        let profile = Profile::parse(&batch.profile)
+            .ok_or_else(|| Error::invalid_request("consolidation batch profile is invalid"))?;
+        self.transaction_immediate(|tx| {
+            if Self::consolidation_review_generation_on(tx)? != generation {
+                return Err(review_stale("consolidation evidence changed during preview"));
+            }
+            let classifications = batch.candidates.iter()
+                .map(|candidate| Self::consolidation_destination(&batch, profile, candidate))
+                .collect::<Result<Vec<_>>>()?;
+            let supersession_destinations = batch.candidates.iter().zip(&classifications)
+                .filter(|(candidate, _)| !candidate.supersedes.is_empty())
+                .map(|(_, (_, hash))| hash.clone())
+                .collect::<BTreeSet<_>>();
+            let mut actions = Vec::with_capacity(batch.candidates.len());
+            let mut destinations = BTreeSet::new();
+            let mut targets = BTreeSet::new();
+            let mut redundant = BTreeSet::new();
+            for (candidate, (classification, hash)) in batch.candidates.iter().zip(classifications) {
+                // A reaffirmation of the replacement adds no action to the
+                // correction already applying that same claim.
+                if candidate.supersedes.is_empty() && supersession_destinations.contains(&hash) {
+                    redundant.insert(candidate.candidate_id.clone());
+                    continue;
+                }
+                if !destinations.insert(hash.clone()) {
+                    return Err(review_stale("multiple reviewed actions share a destination"));
+                }
+                let existing = Self::consolidation_destination_record(tx, &batch, candidate, &classification, &hash, candidate.supersedes.is_empty())?;
+                let reuse_revision = existing.as_deref()
+                    .map(|id| Self::review_destination_revision(tx, id)).transpose()?;
+                let mut supersedes = BTreeMap::new();
+                for id in &candidate.supersedes {
+                    if existing.as_ref() == Some(id) || !targets.insert(id.clone()) {
+                        return Err(review_stale("reviewed actions have overlapping supersession targets"));
+                    }
+                    let revision = Self::review_record_revision(tx, id)?;
+                    let current: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM memory_records WHERE id = ?1
+                         AND profile_id = ?2 AND workspace_id = ?3 AND repo_id IS ?4
+                         AND archived = 0 AND temporal_state = 'current' AND trust_state != 'quarantined'
+                         AND sensitivity != 'secret_blocked')",
+                        params![id, batch.profile, batch.workspace, batch.repo_id], |row| row.get(0),
+                    )?;
+                    if !current {
+                        return Err(review_stale("reviewed supersession target is outside scope or inactive"));
+                    }
+                    supersedes.insert(id.clone(), revision);
+                }
+                actions.push(ConsolidationReviewAction {
+                    candidate_id: candidate.candidate_id.clone(),
+                    record_id: existing.unwrap_or_else(|| ids::new_id("mem")),
+                    classification,
+                    content_hash: hash,
+                    reuse_revision,
+                    supersedes,
+                });
+            }
+            // A standalone reaffirmation of a target that this proposal is
+            // superseding would reactivate that target. Keep the supersession.
+            redundant.extend(actions.iter().filter(|action| {
+                action.reuse_revision.is_some() && action.supersedes.is_empty()
+                    && targets.contains(&action.record_id)
+            }).map(|action| action.candidate_id.clone()));
+            actions.retain(|action| !redundant.contains(&action.candidate_id));
+            batch.candidates.retain(|candidate| !redundant.contains(&candidate.candidate_id));
+            decisions.retain(|decision| !redundant.contains(&decision.candidate_id));
+            if actions.iter().any(|action| targets.contains(&action.record_id)) {
+                return Err(review_stale("a reviewed destination is also a supersession target"));
+            }
+            let mut evidence_ids: BTreeSet<_> = batch.candidates.iter()
+                .filter_map(|candidate| candidate_evidence.get(&candidate.candidate_id))
+                .flatten().cloned().collect();
+            let source_events = evidence_ids.iter().map(|id| {
+                tx.query_row(
+                    "SELECT CASE json_extract(metadata, '$.origin')
+                       WHEN 'conclusion' THEN json_extract(metadata, '$.conclusion_id')
+                       WHEN 'checkpoint' THEN json_extract(metadata, '$.checkpoint_id')
+                     END FROM memory_records WHERE id = ?1",
+                    params![id], |row| row.get::<_, Option<String>>(0),
+                ).optional().map(|id| id.flatten()).map_err(Error::from)
+            }).collect::<Result<Vec<_>>>()?;
+            evidence_ids.extend(source_events.into_iter().flatten());
+            let source_revisions = evidence_ids.into_iter().map(|id| {
+                let revision = Self::review_source_revision(tx, &batch, &id)?;
+                Ok((id, revision))
+            }).collect::<Result<BTreeMap<_, _>>>()?;
+            let instance_id = tx.query_row(
+                "SELECT instance_id FROM instance_metadata WHERE singleton_key = 'default'",
+                [], |row| row.get(0),
+            )?;
+            let snapshot = ConsolidationReviewSnapshot {
+                instance_id, principal: principal.to_string(), policy, source_revisions, actions,
+            };
+            let digest = ConsolidationReviewProposal::compute_digest(&batch, &decisions, &snapshot)?;
+            batch.snapshot_digest.clone_from(&digest);
+            let status = "review_required";
+            let now = ids::now_rfc3339();
+            tx.execute(
+                "INSERT INTO consolidation_proposals(batch_id, scope, proposal_digest,
+                     batch_json, decisions_json, status, created_at, updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?7)",
+                params![batch.batch_id, batch.scope, digest, serde_json::to_string(&batch)?,
+                    serde_json::to_string(&decisions)?, status, now],
+            )?;
+            tx.execute(
+                "INSERT INTO consolidation_review_snapshots(batch_id, snapshot_json) VALUES (?1, ?2)",
+                params![batch.batch_id, serde_json::to_string(&snapshot)?],
+            )?;
+            for id in targets {
+                let revision = Self::consolidation_record_revision(tx, &id)?;
+                tx.execute(
+                    "INSERT INTO consolidation_target_revisions(batch_id, record_id, proposed_revision)
+                     VALUES (?1, ?2, ?3)", params![batch.batch_id, id, revision],
+                )?;
+            }
+            Ok(ConsolidationReviewProposal { batch, decisions, snapshot, digest, status: status.into() })
+        })
+    }
+
+    pub(crate) fn read_consolidation_review(
+        &self,
+        batch_id: &str,
+    ) -> Result<ConsolidationReviewProposal> {
+        Self::read_consolidation_review_on(&*self.conn()?, batch_id)
+    }
+
+    fn read_consolidation_review_on(
+        conn: &rusqlite::Connection,
+        batch_id: &str,
+    ) -> Result<ConsolidationReviewProposal> {
+        let (batch, decisions, snapshot, digest, status): (String, String, String, String, String) =
+            conn.query_row(
+                "SELECT p.batch_json, p.decisions_json, r.snapshot_json, p.proposal_digest, p.status
+                 FROM consolidation_proposals p JOIN consolidation_review_snapshots r USING(batch_id)
+                 WHERE p.batch_id = ?1",
+                params![batch_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            ).optional()?.ok_or_else(|| Error::not_found("reviewed consolidation proposal not found"))?;
+        let proposal = ConsolidationReviewProposal {
+            batch: serde_json::from_str(&batch)?,
+            decisions: serde_json::from_str(&decisions)?,
+            snapshot: serde_json::from_str(&snapshot)?,
+            digest,
+            status,
+        };
+        if proposal.batch.batch_id != batch_id
+            || proposal.batch.snapshot_digest != proposal.digest
+            || ConsolidationReviewProposal::compute_digest(
+                &proposal.batch,
+                &proposal.decisions,
+                &proposal.snapshot,
+            )? != proposal.digest
+        {
+            return Err(review_stale(
+                "stored reviewed consolidation digest mismatch",
+            ));
+        }
+        Ok(proposal)
+    }
+
+    fn review_record_revision(conn: &rusqlite::Connection, id: &str) -> Result<String> {
+        // Ignore recall bookkeeping, which is not a semantic record revision.
+        let mut record = conn
+            .query_row(
+                &format!("SELECT {RECORD_COLS} FROM memory_records WHERE id = ?1"),
+                params![id],
+                row_to_record,
+            )
+            .optional()?
+            .ok_or_else(|| review_stale("reviewed memory record no longer exists"))?;
+        record.last_used_at = None;
+        Ok(ids::sha256_hex(&serde_json::to_vec(&record)?))
+    }
+
+    fn review_destination_revision(conn: &rusqlite::Connection, id: &str) -> Result<String> {
+        let eligible: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_records WHERE id = ?1
+             AND trust_state != 'quarantined' AND sensitivity != 'secret_blocked')",
+            params![id],
+            |row| row.get(0),
+        )?;
+        if !eligible {
+            return Err(review_stale(
+                "reviewed destination is quarantined or blocked",
+            ));
+        }
+        Self::review_record_revision(conn, id)
+    }
+
+    fn review_source_revision(
+        conn: &rusqlite::Connection,
+        batch: &ConsolidationBatch,
+        id: &str,
+    ) -> Result<String> {
+        let (profile, workspace, repo) = (&batch.profile, &batch.workspace, &batch.repo_id);
+        let ledger: Vec<String> = conn.prepare(
+            "SELECT json_array(event_key, policy_state, trust_state, trust_score, source_hash, metadata)
+             FROM evidence_ledger WHERE source_id = ?1 AND profile_id = ?2 AND workspace_id = ?3
+               AND (repo_id IS ?4 OR repo_id IS NULL) ORDER BY event_key",
+        )?.query_map(params![id, profile, workspace, repo], |row| row.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        let blocked: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM evidence_ledger WHERE source_id = ?1
+               AND profile_id = ?2 AND workspace_id = ?3 AND (repo_id IS ?4 OR repo_id IS NULL)
+               AND (policy_state = 'withdrawn' OR trust_state = 'quarantined'))",
+            params![id, profile, workspace, repo],
+            |row| row.get(0),
+        )?;
+        if blocked {
+            return Err(review_stale("reviewed source was withdrawn or quarantined"));
+        }
+        let in_scope_record: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_records WHERE id = ?1 AND profile_id = ?2
+               AND workspace_id = ?3 AND repo_id IS ?4 AND archived = 0
+               AND temporal_state NOT IN ('invalidated', 'superseded') AND trust_state != 'quarantined'
+               AND sensitivity != 'secret_blocked')",
+            params![id, profile, workspace, repo], |row| row.get(0),
+        )?;
+        if in_scope_record {
+            return Ok(ids::sha256_hex(&serde_json::to_vec(&(
+                Self::review_record_revision(conn, id)?,
+                &ledger,
+            ))?));
+        }
+        // All branches bind the source to its authoritative parent scope.
+        // memory_sources have workspace scope and can be lineage roots of
+        // in-scope records; the record itself is also pinned.
+        let event: Option<String> = conn.query_row(
+            "SELECT json_array('turn', t.session_id, t.actor, t.content, t.created_at, t.metadata)
+               FROM visible_turns t JOIN sessions s ON s.id = t.session_id
+               WHERE t.id = ?1 AND s.profile_id = ?2 AND s.workspace_id = ?3 AND s.repo_id IS ?4
+             UNION ALL
+             SELECT json_array('conclusion', target, content, source_id, created_at, metadata)
+               FROM conclusions WHERE id = ?1 AND profile_id = ?2 AND workspace_id = ?3 AND repo_id IS ?4
+             UNION ALL
+             SELECT json_array('checkpoint', session_id, summary, changed_files, decisions, blockers,
+                 next_steps, tests_run, tests_not_run, branch, commit_sha, created_at)
+               FROM checkpoints WHERE id = ?1 AND profile_id = ?2 AND workspace_id = ?3 AND repo_id IS ?4
+             UNION ALL
+             SELECT json_array('source', kind, source_path, source_hash, created_at, ingested_at, metadata)
+               FROM memory_sources WHERE id = ?1 AND profile_id = ?2 AND workspace_id = ?3
+                 AND COALESCE(json_extract(metadata, '$.withdrawn'), 0) = 0",
+            params![id, profile, workspace, repo], |row| row.get(0),
+        ).optional()?;
+        let event = event.ok_or_else(|| {
+            review_stale("reviewed source is missing, inactive, or outside scope")
+        })?;
+        Ok(ids::sha256_hex(&serde_json::to_vec(&(event, ledger))?))
+    }
+
+    pub(crate) fn apply_reviewed_consolidation(
+        &self,
+        batch_id: &str,
+        policy: &ConsolidationPolicy,
+        auth: &ConsolidationReviewAuthorization<'_>,
+    ) -> Result<Vec<String>> {
+        let proposal = self.read_consolidation_review(batch_id)?;
+        self.apply_consolidation_proposal_inner(batch_id, policy, &proposal.decisions, Some(auth))
+    }
+
     /// Apply an already persisted, validated proposal atomically. The caller
     /// must supply the exact decision snapshot that was persisted with it.
     pub fn apply_consolidation_proposal(
@@ -906,9 +1284,27 @@ impl Store {
         policy: &crate::consolidation::ConsolidationPolicy,
         decisions: &[ConsolidationDecision],
     ) -> Result<Vec<String>> {
-        if policy.mode != crate::consolidation::ConsolidationMode::Automatic {
+        self.apply_consolidation_proposal_inner(batch_id, policy, decisions, None)
+    }
+
+    fn apply_consolidation_proposal_inner(
+        &self,
+        batch_id: &str,
+        policy: &ConsolidationPolicy,
+        decisions: &[ConsolidationDecision],
+        auth: Option<&ConsolidationReviewAuthorization<'_>>,
+    ) -> Result<Vec<String>> {
+        if auth.is_none() {
+            self.require_unsigned_dream_allowed()?;
+        }
+        let mode = if auth.is_some() {
+            ConsolidationMode::Reviewed
+        } else {
+            ConsolidationMode::Automatic
+        };
+        if policy.mode != mode {
             return Err(Error::invalid_request(
-                "consolidation application requires automatic policy mode",
+                "consolidation policy mode does not match apply authority",
             ));
         }
         policy.validate().map_err(Error::invalid_request)?;
@@ -924,12 +1320,23 @@ impl Store {
                 )
                 .optional()?
                 .ok_or_else(|| Error::not_found("consolidation proposal not found"))?;
-            if status == "applied" {
-                return stored_record_ids
-                    .map(|raw| serde_json::from_str(&raw).map_err(Error::from))
-                    .transpose()
-                    .map(|ids| ids.unwrap_or_default());
-            }
+            let reviewed = if let Some(auth) = auth {
+                let proposal = Self::read_consolidation_review_on(tx, batch_id)?;
+                let key = self.review_approval_public_key.as_deref()
+                    .ok_or_else(|| Error::policy("reviewed consolidation approval is not configured"))?;
+                proposal.verify_approval(auth, key)?;
+                let instance_id: String = tx.query_row(
+                    "SELECT instance_id FROM instance_metadata WHERE singleton_key = 'default'",
+                    [], |row| row.get(0),
+                )?;
+                if instance_id != proposal.snapshot.instance_id {
+                    return Err(review_stale("reviewed consolidation belongs to a different store"));
+                }
+                Some(proposal)
+            } else {
+                Self::reject_reviewed_batch(tx, batch_id)?;
+                None
+            };
             if status == "reverted" {
                 return Err(Error::invalid_request(
                     "consolidation proposal has already been reverted",
@@ -960,7 +1367,24 @@ impl Store {
             let profile = Profile::parse(&batch.profile)
                 .ok_or_else(|| Error::invalid_request("consolidation batch profile is invalid"))?;
             enforce_consolidation_budget(&batch, policy)?;
+            if status == "applied" {
+                if reviewed.is_some() && stored_record_ids.is_none() {
+                    return Err(review_stale("reviewed apply receipt is missing"));
+                }
+                return stored_record_ids
+                    .map(|raw| serde_json::from_str(&raw).map_err(Error::from))
+                    .transpose()
+                    .map(|ids| ids.unwrap_or_default());
+            }
+            if let Some(proposal) = &reviewed {
+                if status != "review_required" {
+                    return Err(review_stale("reviewed consolidation is unavailable for apply"));
+                }
+                Self::validate_reviewed_revisions(tx, proposal, profile)?;
+            }
+
             let mut applied = Vec::new();
+            let mut active_memory_mutation_sequence = None;
             for decision in decisions {
                 let Some(candidate) = batch.candidates.iter().find(|item| item.candidate_id == decision.candidate_id) else {
                     return Err(Error::invalid_request("consolidation decision references unknown candidate"));
@@ -988,104 +1412,25 @@ impl Store {
                     .temporal_state
                     .as_ref()
                     .map(|_| temporal_state.as_str());
-                let record_type = RecordType::parse(&candidate.claim_class)
-                    .ok_or_else(|| Error::invalid_request("consolidation claim class is invalid"))?;
-                let classification = crate::policy::classify_as(
-                    &candidate.claim,
-                    profile,
-                    batch.repo_id.is_some(),
-                    record_type,
-                );
-                let exact_content_hash = ids::exact_content_hash(
-                    profile.as_str(),
-                    &batch.workspace,
-                    batch.repo_id.as_deref(),
-                    classification.record_type.as_str(),
-                    classification.scope.as_str(),
-                    &candidate.claim,
-                );
-                let existing: Option<String> = tx.query_row(
-                    "SELECT id FROM memory_records
-                     WHERE content_hash = ?1 AND profile_id = ?2 AND workspace_id = ?3
-                       AND repo_id IS ?4 AND type = ?5 AND scope = ?6
-                       AND archived = 0
-                       AND COALESCE(temporal_state, 'current') = 'current'
-                     ORDER BY updated_at DESC, id DESC LIMIT 1",
-                    rusqlite::params![
-                        exact_content_hash,
-                        profile.as_str(),
-                        &batch.workspace,
-                        batch.repo_id.as_deref(),
-                        classification.record_type.as_str(),
-                        classification.scope.as_str(),
-                    ],
-                    |row| row.get(0),
-                ).optional()?;
-                let existing = match existing {
-                    Some(id) => Some(id),
-                    None => tx
-                        .query_row(
-                            "SELECT id FROM memory_records
-                             WHERE profile_id = ?1 AND workspace_id = ?2
-                               AND repo_id IS ?3 AND type = ?4 AND scope = ?5
-                               AND content = ?6 AND archived = 0
-                               AND COALESCE(temporal_state, 'current') = 'current'
-                             ORDER BY updated_at DESC, id DESC LIMIT 1",
-                            rusqlite::params![
-                                profile.as_str(),
-                                &batch.workspace,
-                                batch.repo_id.as_deref(),
-                                classification.record_type.as_str(),
-                                classification.scope.as_str(),
-                                &candidate.claim,
-                            ],
-                            |row| row.get(0),
-                        )
-                        .optional()?,
+                let reviewed_action = reviewed.as_ref().map(|proposal| {
+                    proposal.snapshot.actions.iter().find(|action| action.candidate_id == candidate.candidate_id)
+                        .ok_or_else(|| review_stale("reviewed action is missing"))
+                }).transpose()?;
+                let (classification, exact_content_hash) = if let Some(action) = reviewed_action {
+                    (action.classification.clone(), action.content_hash.clone())
+                } else {
+                    Self::consolidation_destination(&batch, profile, candidate)?
                 };
-                // Fresh evidence may re-adopt a plainly archived claim, but an
-                // inactive replacement must never archive other current targets.
-                let existing = if existing.is_none() && decision.supersedes.is_empty() {
-                    tx.query_row(
-                        "SELECT id FROM memory_records WHERE content_hash = ?1
-                         AND profile_id = ?2 AND workspace_id = ?3 AND repo_id IS ?4
-                         AND type = ?5 AND scope = ?6 AND archived = 1
-                         AND COALESCE(temporal_state, 'current') = 'current'",
-                        params![exact_content_hash, profile.as_str(), batch.workspace,
-                            batch.repo_id.as_deref(), classification.record_type.as_str(),
-                            classification.scope.as_str()],
-                        |row| row.get(0),
-                    ).optional()?
-                } else { existing };
+                let existing = if let Some(action) = reviewed_action {
+                    action.reuse_revision.as_ref().map(|_| action.record_id.clone())
+                } else {
+                    Self::consolidation_destination_record(tx, &batch, candidate, &classification, &exact_content_hash, decision.supersedes.is_empty())?
+                };
                 let (record_id, reused_existing) = if let Some(id) = existing {
                     (id, true)
                 } else {
-                    let inactive_exact: Option<String> = tx
-                        .query_row(
-                            "SELECT id FROM memory_records
-                             WHERE content_hash = ?1 AND profile_id = ?2 AND workspace_id = ?3
-                               AND repo_id IS ?4 AND type = ?5 AND scope = ?6
-                               AND (archived != 0
-                                    OR COALESCE(temporal_state, 'current') != 'current')
-                             ORDER BY updated_at DESC, id DESC LIMIT 1",
-                            rusqlite::params![
-                                &exact_content_hash,
-                                profile.as_str(),
-                                &batch.workspace,
-                                batch.repo_id.as_deref(),
-                                classification.record_type.as_str(),
-                                classification.scope.as_str(),
-                            ],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    if inactive_exact.is_some() {
-                        return Err(Error::new(
-                            ErrorCode::BundlePlanStale,
-                            "consolidation exact-hash replacement is inactive",
-                        ));
-                    }
-                    let id = ids::new_id("mem");
+                    let id = reviewed_action.map(|action| action.record_id.clone())
+                        .unwrap_or_else(|| ids::new_id("mem"));
                     let now = ids::now_rfc3339();
                     let record = MemoryRecord {
                         id: id.clone(), profile_id: profile.as_str().into(), workspace_id: batch.workspace.clone(),
@@ -1105,6 +1450,10 @@ impl Store {
                     (id, false)
                 };
                 if reused_existing {
+                    if active_memory_mutation_sequence.is_none() {
+                        active_memory_mutation_sequence =
+                            Some(next_active_memory_mutation_sequence(tx)?);
+                    }
                     let (raw_source_ids, raw_metadata): (String, String) = tx.query_row(
                         "SELECT source_ids, metadata FROM memory_records WHERE id = ?1",
                         rusqlite::params![&record_id],
@@ -1112,7 +1461,9 @@ impl Store {
                     )?;
                     let mut source_ids = json_str_list(&raw_source_ids);
                     for source_id in &candidate.source_ids {
-                        if !source_ids.contains(source_id) {
+                        if !source_ids.contains(source_id)
+                            && (reviewed_action.is_none() || source_id != &record_id)
+                        {
                             source_ids.push(source_id.clone());
                         }
                     }
@@ -1128,8 +1479,9 @@ impl Store {
                              temporal_state = COALESCE(?2, temporal_state),
                              valid_until = COALESCE(?3, valid_until),
                              historical_reason = COALESCE(?4, historical_reason),
-                             metadata = ?5, updated_at = ?6, archived = 0
-                         WHERE id = ?7 AND (archived = 0 OR ?8 = 1)
+                             metadata = ?5, updated_at = ?6, archived = 0,
+                             active_memory_mutation_sequence = ?7
+                         WHERE id = ?8 AND (archived = 0 OR ?9 = 1)
                            AND COALESCE(temporal_state, 'current') = 'current'",
                         rusqlite::params![
                             serde_json::to_string(&source_ids)?,
@@ -1138,6 +1490,8 @@ impl Store {
                             candidate.historical_reason.as_deref(),
                             metadata.to_string(),
                             ids::now_rfc3339(),
+                            active_memory_mutation_sequence
+                                .expect("sequence initialized before reused-record update"),
                             &record_id,
                             decision.supersedes.is_empty(),
                         ],
@@ -1174,10 +1528,202 @@ impl Store {
         Ok(ids)
     }
 
+    fn consolidation_destination(
+        batch: &ConsolidationBatch,
+        profile: Profile,
+        candidate: &ConsolidationCandidate,
+    ) -> Result<(crate::policy::Classification, String)> {
+        let record_type = RecordType::parse(&candidate.claim_class)
+            .ok_or_else(|| Error::invalid_request("consolidation claim class is invalid"))?;
+        let classification = crate::policy::classify_as(
+            &candidate.claim,
+            profile,
+            batch.repo_id.is_some(),
+            record_type,
+        );
+        let exact_content_hash = ids::exact_content_hash(
+            profile.as_str(),
+            &batch.workspace,
+            batch.repo_id.as_deref(),
+            classification.record_type.as_str(),
+            classification.scope.as_str(),
+            &candidate.claim,
+        );
+        Ok((classification, exact_content_hash))
+    }
+
+    fn consolidation_destination_record(
+        tx: &rusqlite::Transaction<'_>,
+        batch: &ConsolidationBatch,
+        candidate: &ConsolidationCandidate,
+        classification: &crate::policy::Classification,
+        exact_content_hash: &str,
+        allow_archived_reuse: bool,
+    ) -> Result<Option<String>> {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT id FROM memory_records
+             WHERE content_hash = ?1 AND profile_id = ?2 AND workspace_id = ?3
+               AND repo_id IS ?4 AND type = ?5 AND scope = ?6
+               AND archived = 0
+               AND COALESCE(temporal_state, 'current') = 'current'
+             ORDER BY updated_at DESC, id DESC LIMIT 1",
+                rusqlite::params![
+                    exact_content_hash,
+                    batch.profile,
+                    &batch.workspace,
+                    batch.repo_id.as_deref(),
+                    classification.record_type.as_str(),
+                    classification.scope.as_str(),
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let existing = match existing {
+            Some(id) => Some(id),
+            None => tx
+                .query_row(
+                    "SELECT id FROM memory_records
+                     WHERE profile_id = ?1 AND workspace_id = ?2
+                       AND repo_id IS ?3 AND type = ?4 AND scope = ?5
+                       AND content = ?6 AND archived = 0
+                       AND COALESCE(temporal_state, 'current') = 'current'
+                     ORDER BY updated_at DESC, id DESC LIMIT 1",
+                    rusqlite::params![
+                        batch.profile,
+                        &batch.workspace,
+                        batch.repo_id.as_deref(),
+                        classification.record_type.as_str(),
+                        classification.scope.as_str(),
+                        &candidate.claim,
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?,
+        };
+        // Fresh evidence may re-adopt a plainly archived claim, but an
+        // inactive replacement must never archive other current targets.
+        let existing = if existing.is_none() && allow_archived_reuse {
+            tx.query_row(
+                "SELECT id FROM memory_records WHERE content_hash = ?1
+                 AND profile_id = ?2 AND workspace_id = ?3 AND repo_id IS ?4
+                 AND type = ?5 AND scope = ?6 AND archived = 1
+                 AND COALESCE(temporal_state, 'current') = 'current'",
+                params![
+                    exact_content_hash,
+                    batch.profile,
+                    batch.workspace,
+                    batch.repo_id.as_deref(),
+                    classification.record_type.as_str(),
+                    classification.scope.as_str()
+                ],
+                |row| row.get(0),
+            )
+            .optional()?
+        } else {
+            existing
+        };
+        if existing.is_none() {
+            let inactive_exact: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM memory_records
+                     WHERE content_hash = ?1 AND profile_id = ?2 AND workspace_id = ?3
+                       AND repo_id IS ?4 AND type = ?5 AND scope = ?6
+                       AND (archived != 0
+                            OR COALESCE(temporal_state, 'current') != 'current')
+                     ORDER BY updated_at DESC, id DESC LIMIT 1",
+                    rusqlite::params![
+                        exact_content_hash,
+                        batch.profile,
+                        &batch.workspace,
+                        batch.repo_id.as_deref(),
+                        classification.record_type.as_str(),
+                        classification.scope.as_str(),
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if inactive_exact.is_some() {
+                return Err(Error::new(
+                    ErrorCode::BundlePlanStale,
+                    "consolidation exact-hash replacement is inactive",
+                ));
+            }
+        }
+        Ok(existing)
+    }
+
+    fn validate_reviewed_revisions(
+        tx: &rusqlite::Transaction<'_>,
+        proposal: &ConsolidationReviewProposal,
+        profile: Profile,
+    ) -> Result<()> {
+        let batch = &proposal.batch;
+        for (id, expected) in &proposal.snapshot.source_revisions {
+            if Self::review_source_revision(tx, batch, id)? != *expected {
+                return Err(review_stale("reviewed source changed before apply"));
+            }
+        }
+        for (candidate, action) in batch.candidates.iter().zip(&proposal.snapshot.actions) {
+            let (classification, hash) =
+                Self::consolidation_destination(batch, profile, candidate)?;
+            if action.candidate_id != candidate.candidate_id
+                || action.classification != classification
+                || action.content_hash != hash
+            {
+                return Err(review_stale(
+                    "reviewed output classification changed before apply",
+                ));
+            }
+            let existing = Self::consolidation_destination_record(
+                tx,
+                batch,
+                candidate,
+                &classification,
+                &hash,
+                candidate.supersedes.is_empty(),
+            )?;
+            let unchanged = match (existing.as_deref(), action.reuse_revision.as_deref()) {
+                (None, None) => true,
+                (Some(id), Some(revision)) if id == action.record_id => {
+                    Self::review_destination_revision(tx, id)? == revision
+                }
+                _ => false,
+            };
+            if !unchanged {
+                return Err(review_stale("reviewed destination changed before apply"));
+            }
+            for (id, revision) in &action.supersedes {
+                if Self::review_record_revision(tx, id)? != *revision {
+                    return Err(review_stale(
+                        "reviewed supersession target changed before apply",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reject_reviewed_batch(conn: &rusqlite::Connection, batch_id: &str) -> Result<()> {
+        let reviewed: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM consolidation_review_snapshots WHERE batch_id = ?1)",
+            params![batch_id],
+            |row| row.get(0),
+        )?;
+        if reviewed {
+            return Err(Error::policy(
+                "reviewed consolidation requires proposal-bound approval",
+            ));
+        }
+        Ok(())
+    }
+
     /// Guarded inverse for an applied batch. Records changed after adoption
     /// are left untouched; this is never a whole-database rollback.
     pub fn undo_consolidation_proposal(&self, batch_id: &str) -> Result<Vec<String>> {
+        self.require_unsigned_dream_allowed()?;
         self.transaction_immediate(|tx| {
+            Self::reject_reviewed_batch(tx, batch_id)?;
             let status: String = tx
                 .query_row(
                     "SELECT status FROM consolidation_proposals WHERE batch_id = ?1",
@@ -1202,6 +1748,7 @@ impl Store {
                 .collect::<std::result::Result<Vec<String>, _>>()?;
             drop(stmt);
             let mut reverted = Vec::new();
+            let mut reactivation_sequence = None;
             for replacement_id in &ids {
                 let old_records = tx
                     .prepare(
@@ -1252,11 +1799,21 @@ impl Store {
                     let previous_historical_reason = previous
                         .get("historical_reason")
                         .and_then(Value::as_str);
+                    let mutation_sequence = if previous_archived == 0 {
+                        if reactivation_sequence.is_none() {
+                            reactivation_sequence =
+                                Some(next_active_memory_mutation_sequence(tx)?);
+                        }
+                        reactivation_sequence
+                    } else {
+                        None
+                    };
                     tx.execute(
                         "UPDATE memory_records
                          SET archived = ?1, temporal_state = ?2, superseded_by = ?3,
                              valid_until = ?4, historical_reason = ?5,
-                             updated_at = ?6, metadata = ?7
+                             updated_at = ?6, metadata = ?7,
+                             active_memory_mutation_sequence = COALESCE(?9, active_memory_mutation_sequence)
                          WHERE id = ?8",
                         rusqlite::params![
                             previous_archived,
@@ -1267,6 +1824,7 @@ impl Store {
                             ids::now_rfc3339(),
                             previous_metadata.to_string(),
                             old_id,
+                            mutation_sequence,
                         ],
                     )?;
                 }
@@ -1562,7 +2120,7 @@ impl Store {
     }
 
     pub fn record_evidence_ledger_in_transaction(
-        tx: &rusqlite::Transaction<'_>,
+        tx: &rusqlite::Connection,
         entry: &EvidenceLedgerEntry,
     ) -> Result<()> {
         tx.execute(
@@ -1593,7 +2151,7 @@ impl Store {
     }
 
     pub fn record_policy_event_in_transaction(
-        tx: &rusqlite::Transaction<'_>,
+        tx: &rusqlite::Connection,
         profile_id: Option<&str>,
         workspace_id: Option<&str>,
         kind: &str,
@@ -1611,18 +2169,13 @@ impl Store {
 
     /// Run migrations and probe FTS5. Idempotent.
     fn migrate(&mut self) -> Result<()> {
-        let conn = self.conn()?;
+        let mut conn = self.conn()?;
         conn.execute_batch(MIGRATION_INIT)?;
         ensure_memory_record_ref_columns(&conn)?;
 
         // Record schema version in a tiny meta table.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
-        )?;
-        conn.execute(
-            "INSERT INTO schema_meta(key, value) VALUES ('schema_version', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![STORAGE_SCHEMA_VERSION.to_string()],
         )?;
         conn.execute_batch(MIGRATION_DREAM_RUNS)?;
         conn.execute_batch(MIGRATION_EVIDENCE_LEDGER)?;
@@ -1638,13 +2191,31 @@ impl Store {
         conn.execute_batch(MIGRATION_DREAM_JOBS)?;
         conn.execute_batch(MIGRATION_PORTABLE_BUNDLES)?;
         conn.execute_batch(MIGRATION_CONSOLIDATION_PROPOSALS)?;
+        conn.execute_batch(MIGRATION_SCHEDULER_MUTATION_FRONTIER)?;
+        migrate_scheduler_source_rowids(&mut conn)?;
+        ensure_column(
+            &conn,
+            "memory_records",
+            "active_memory_mutation_sequence",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_memory_records_active_mutation_sequence
+             ON memory_records(active_memory_mutation_sequence);",
+        )?;
         ensure_column(
             &conn,
             "consolidation_proposals",
             "applied_record_ids_json",
             "TEXT",
         )?;
+        conn.execute_batch(MIGRATION_REVIEWED_LIFECYCLE)?;
         ensure_instance_metadata(&conn)?;
+        conn.execute(
+            "INSERT INTO schema_meta(key, value) VALUES ('schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![STORAGE_SCHEMA_VERSION.to_string()],
+        )?;
 
         // Probe FTS5 by attempting the virtual-table migration. If the SQLite
         // build lacks FTS5, this errors; we then fall back to LIKE search.
@@ -1890,8 +2461,20 @@ impl Store {
         commit: Option<&str>,
         is_git: bool,
     ) -> Result<()> {
-        let now = ids::now_rfc3339();
         let conn = self.conn()?;
+        Self::ensure_repo_on(&conn, repo_id, root, remote, branch, commit, is_git)
+    }
+
+    pub(crate) fn ensure_repo_on(
+        conn: &rusqlite::Connection,
+        repo_id: &str,
+        root: Option<&str>,
+        remote: Option<&str>,
+        branch: Option<&str>,
+        commit: Option<&str>,
+        is_git: bool,
+    ) -> Result<()> {
+        let now = ids::now_rfc3339();
         conn.execute(
             "INSERT INTO repos(repo_id, root, remote, branch, commit_sha, is_git, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
@@ -2992,16 +3575,52 @@ impl Store {
     /// Idempotent insert keyed on `content_hash`. If a record with the same
     /// content hash exists, returns `Skipped` and merges any new source ids.
     pub fn upsert_record(&self, new: &NewRecord) -> Result<UpsertOutcome> {
-        let existing = match self.find_by_content_hash(&new.content_hash)? {
+        self.transaction_immediate(|tx| Self::upsert_record_in_transaction(tx, new, None))
+    }
+
+    pub(crate) fn upsert_record_in_transaction(
+        tx: &rusqlite::Transaction<'_>,
+        new: &NewRecord,
+        conclusion: Option<(&str, &str)>,
+    ) -> Result<UpsertOutcome> {
+        let existing = match Self::find_by_content_hash_on(tx, &new.content_hash)? {
             Some(existing) => Some(existing),
-            None => self.find_current_by_exact_content(
-                &new.profile_id,
-                &new.workspace_id,
-                new.repo_id.as_deref(),
-                new.record_type.as_str(),
-                new.scope.as_str(),
-                &new.content,
-            )?,
+            None => match conclusion {
+                Some((target, legacy_hash)) => tx
+                    .query_row(
+                        &format!(
+                            "SELECT {RECORD_COLS} FROM memory_records
+                         WHERE profile_id = ?1 AND workspace_id = ?2 AND repo_id IS ?3
+                           AND type = ?4 AND scope = ?5
+                           AND json_extract(metadata, '$.origin') = 'conclusion'
+                           AND json_extract(metadata, '$.target') = ?6
+                           AND (content_hash = ?7 OR (content = ?8 AND archived = 0
+                                AND COALESCE(temporal_state, 'current') = 'current'))
+                         ORDER BY archived, updated_at DESC, id DESC LIMIT 1"
+                        ),
+                        params![
+                            new.profile_id,
+                            new.workspace_id,
+                            new.repo_id,
+                            new.record_type.as_str(),
+                            new.scope.as_str(),
+                            target,
+                            legacy_hash,
+                            &new.content
+                        ],
+                        row_to_record,
+                    )
+                    .optional()?,
+                None => Self::find_current_by_exact_content_on(
+                    tx,
+                    &new.profile_id,
+                    &new.workspace_id,
+                    new.repo_id.as_deref(),
+                    new.record_type.as_str(),
+                    new.scope.as_str(),
+                    &new.content,
+                )?,
+            },
         };
         if let Some(existing) = existing {
             // Merge source ids and only fill missing allowlisted provenance.
@@ -3011,8 +3630,7 @@ impl Store {
                 .get("conclusion_id")
                 .and_then(Value::as_str)
             {
-                let conn = self.conn()?;
-                conn.query_row(
+                tx.query_row(
                     "SELECT metadata FROM conclusions WHERE id = ?1 AND profile_id = ?2 AND workspace_id = ?3 AND repo_id IS ?4 AND target = ?5 AND content = ?6",
                     params![id, existing.profile_id, existing.workspace_id, existing.repo_id, existing.metadata.get("target").and_then(Value::as_str), existing.content],
                     |row| row.get(0),
@@ -3032,16 +3650,56 @@ impl Store {
                         merged.push(sid.clone());
                     }
                 }
-                let now = ids::now_rfc3339();
-                let conn = self.conn()?;
-                conn.execute(
-                    "UPDATE memory_records SET source_ids = ?1, metadata = ?2, updated_at = ?3 WHERE id = ?4",
-                    params![serde_json::to_string(&merged)?, merged_metadata.to_string(), if new.source_ids.is_empty() { existing.updated_at.clone() } else { now }, existing.id],
+                let existing_id = existing.id.clone();
+                let merged_source_ids = serde_json::to_string(&merged)?;
+                let merged_metadata = merged_metadata.to_string();
+                let is_scheduler_eligible: bool = tx.query_row(
+                    "SELECT EXISTS(
+                             SELECT 1 FROM memory_records
+                             WHERE id = ?1 AND archived = 0
+                               AND sensitivity != 'secret_blocked'
+                               AND trust_state != 'quarantined'
+                         )",
+                    params![existing_id],
+                    |row| row.get(0),
                 )?;
+                let mutation_sequence = if is_scheduler_eligible {
+                    Some(next_active_memory_mutation_sequence(tx)?)
+                } else {
+                    None
+                };
+                let updated_at = if new.source_ids.is_empty() {
+                    existing.updated_at.clone()
+                } else {
+                    ids::now_rfc3339()
+                };
+                tx.execute(
+                        "UPDATE memory_records
+                         SET source_ids = ?1, metadata = ?2, updated_at = ?3,
+                             active_memory_mutation_sequence = COALESCE(?4, active_memory_mutation_sequence)
+                         WHERE id = ?5",
+                        params![
+                            merged_source_ids,
+                            merged_metadata,
+                            updated_at,
+                            mutation_sequence,
+                            existing_id
+                        ],
+                    )?;
             }
             return Ok(UpsertOutcome::Skipped(existing.id));
         }
 
+        // Retain the legacy hash for the usual user conclusion. An older
+        // record with a different origin or target may already own it.
+        let content_hash = match conclusion {
+            Some(("user", legacy_hash))
+                if Self::find_by_content_hash_on(tx, legacy_hash)?.is_none() =>
+            {
+                legacy_hash
+            }
+            _ => &new.content_hash,
+        };
         let id = ids::new_id("mem");
         let now = ids::now_rfc3339();
         let (trust_state, trust_score, quarantine_reason, quarantined_at) =
@@ -3055,8 +3713,7 @@ impl Store {
             historical_reason,
             temporal_state,
         ) = temporal_defaults_for_new_record(new, &now);
-        let conn = self.conn()?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO memory_records(
                 id, profile_id, workspace_id, repo_id, subject_id, episode_id,
                 scope, type, content, related_files, tags, sensitivity,
@@ -3082,7 +3739,7 @@ impl Store {
                 new.portability.as_str(),
                 new.confidence,
                 serde_json::to_string(&new.source_ids)?,
-                new.content_hash,
+                content_hash,
                 serde_json::to_string(&new.supersedes)?,
                 now,
                 trust_state,
@@ -3145,24 +3802,47 @@ impl Store {
         workspace_id: Option<&str>,
         ids_to_promote: &[String],
     ) -> Result<(Vec<String>, Vec<String>)> {
-        let now = ids::now_rfc3339();
         let mut promoted = Vec::new();
         let mut not_found = Vec::new();
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
+        // Serialize mutations before reading state so this transaction cannot
+        // keep a stale WAL snapshot while waiting for the mutation counter.
+        tx.execute(
+            "UPDATE active_memory_mutation_counter
+             SET sequence = sequence
+             WHERE singleton = 1",
+            [],
+        )?;
+        let mut mutation_sequence = None;
+        let mut now = None;
         {
             let mut stmt = tx.prepare(
                 "UPDATE memory_records
                  SET trust_state = 'trusted', trust_score = 1.0,
-                     quarantine_reason = NULL, promoted_at = ?1, updated_at = ?1
-                 WHERE id = ?2 AND trust_state = 'quarantined'",
+                     quarantine_reason = NULL, promoted_at = ?1, updated_at = ?1,
+                     active_memory_mutation_sequence = ?2
+                 WHERE id = ?3 AND trust_state = 'quarantined'",
             )?;
             for id in ids_to_promote {
                 if !self.scoped_record_exists(&tx, id, profile_id, workspace_id)? {
                     not_found.push(id.clone());
                     continue;
                 }
-                if stmt.execute(params![now, id])? > 0 {
+                if mutation_sequence.is_none() {
+                    // The sequence is invisible to scheduler snapshots until
+                    // this transaction commits, so it orders the eligibility
+                    // change after snapshots that cannot yet observe it.
+                    let sequence = next_active_memory_mutation_sequence(&tx)?;
+                    mutation_sequence = Some(sequence);
+                    now = Some(ids::now_rfc3339());
+                }
+                let changed = stmt.execute(params![
+                    now.as_deref().expect("timestamp initialized with sequence"),
+                    mutation_sequence.expect("sequence initialized before update"),
+                    id
+                ])?;
+                if changed > 0 {
                     promoted.push(id.clone());
                 } else {
                     not_found.push(id.clone());
@@ -3276,16 +3956,27 @@ impl Store {
         patch_run_id: &str,
         reason: &str,
     ) -> Result<(Vec<String>, Vec<String>)> {
-        let now = ids::now_rfc3339();
         let mut restored = Vec::new();
         let mut not_found = Vec::new();
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
+        // Serialize mutations before reading state so this transaction cannot
+        // keep a stale WAL snapshot while waiting for the mutation counter.
+        tx.execute(
+            "UPDATE active_memory_mutation_counter
+             SET sequence = sequence
+             WHERE singleton = 1",
+            [],
+        )?;
+        let mut mutation_sequence = None;
+        let mut now = None;
         {
             let mut select =
                 tx.prepare("SELECT metadata, archived FROM memory_records WHERE id = ?1")?;
             let mut update = tx.prepare(
-                "UPDATE memory_records SET archived = 0, updated_at = ?1, metadata = ?2 WHERE id = ?3 AND archived = 1",
+                "UPDATE memory_records SET archived = 0, updated_at = ?1, metadata = ?2,
+                    active_memory_mutation_sequence = ?3
+                 WHERE id = ?4 AND archived = 1",
             )?;
             for id in ids_to_restore {
                 if !self.scoped_record_exists(&tx, id, profile_id, workspace_id)? {
@@ -3312,13 +4003,24 @@ impl Store {
                     not_found.push(id.clone());
                     continue;
                 }
+                if mutation_sequence.is_none() {
+                    // Acquire the writer lock and allocate a commit-ordered
+                    // sequence before taking the mutation timestamp.
+                    let sequence = next_active_memory_mutation_sequence(&tx)?;
+                    mutation_sequence = Some(sequence);
+                    now = Some(ids::now_rfc3339());
+                }
+                let updated_at = now.as_deref().expect("timestamp initialized with sequence");
                 if let Some(obj) = metadata.as_object_mut() {
                     obj.insert("state".to_string(), Value::String("restored".to_string()));
                     obj.insert(
                         "policy_outcome".to_string(),
                         Value::String("restored".to_string()),
                     );
-                    obj.insert("restored_at".to_string(), Value::String(now.clone()));
+                    obj.insert(
+                        "restored_at".to_string(),
+                        Value::String(updated_at.to_string()),
+                    );
                     obj.insert(
                         "restored_by_patch_run_id".to_string(),
                         Value::String(patch_run_id.to_string()),
@@ -3328,7 +4030,13 @@ impl Store {
                         Value::String(reason.to_string()),
                     );
                 }
-                if update.execute(params![now, metadata.to_string(), id])? > 0 {
+                if update.execute(params![
+                    updated_at,
+                    metadata.to_string(),
+                    mutation_sequence.expect("sequence initialized before update"),
+                    id
+                ])? > 0
+                {
                     restored.push(id.clone());
                 }
             }
@@ -3339,6 +4047,13 @@ impl Store {
 
     pub fn find_by_content_hash(&self, content_hash: &str) -> Result<Option<MemoryRecord>> {
         let conn = self.conn()?;
+        Self::find_by_content_hash_on(&conn, content_hash)
+    }
+
+    fn find_by_content_hash_on(
+        conn: &rusqlite::Connection,
+        content_hash: &str,
+    ) -> Result<Option<MemoryRecord>> {
         let result = conn
             .query_row(
                 &format!("SELECT {RECORD_COLS} FROM memory_records WHERE content_hash = ?1"),
@@ -3359,6 +4074,26 @@ impl Store {
         content: &str,
     ) -> Result<Option<MemoryRecord>> {
         let conn = self.conn()?;
+        Self::find_current_by_exact_content_on(
+            &conn,
+            profile_id,
+            workspace_id,
+            repo_id,
+            record_type,
+            scope,
+            content,
+        )
+    }
+
+    fn find_current_by_exact_content_on(
+        conn: &rusqlite::Connection,
+        profile_id: &str,
+        workspace_id: &str,
+        repo_id: Option<&str>,
+        record_type: &str,
+        scope: &str,
+        content: &str,
+    ) -> Result<Option<MemoryRecord>> {
         conn.query_row(
             &format!(
                 "SELECT {RECORD_COLS} FROM memory_records
@@ -3404,13 +4139,14 @@ impl Store {
         now: &str,
     ) -> Result<Option<MemoryRecord>> {
         let mut conn = self.conn()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !self.scoped_record_exists(&tx, old_id, profile_id, Some(workspace_id))?
             || !self.scoped_record_exists(&tx, new_id, profile_id, Some(workspace_id))?
         {
             tx.commit()?;
             return Ok(None);
         }
+        let mutation_sequence = next_active_memory_mutation_sequence(&tx)?;
 
         tx.execute(
             "UPDATE memory_records
@@ -3418,9 +4154,18 @@ impl Store {
                  superseded_by = ?4,
                  valid_until = COALESCE(valid_until, ?5),
                  historical_reason = ?6,
-                 updated_at = ?5
+                 updated_at = ?5,
+                 active_memory_mutation_sequence = ?7
              WHERE profile_id = ?1 AND workspace_id = ?2 AND id = ?3",
-            params![profile_id, workspace_id, old_id, new_id, now, reason],
+            params![
+                profile_id,
+                workspace_id,
+                old_id,
+                new_id,
+                now,
+                reason,
+                mutation_sequence
+            ],
         )?;
 
         let raw: String = tx.query_row(
@@ -3434,7 +4179,8 @@ impl Store {
             supersedes.push(old_id.to_string());
             tx.execute(
                 "UPDATE memory_records
-                 SET supersedes = ?4, updated_at = ?5
+                 SET supersedes = ?4, updated_at = ?5,
+                     active_memory_mutation_sequence = ?6
                  WHERE profile_id = ?1 AND workspace_id = ?2 AND id = ?3",
                 params![
                     profile_id,
@@ -3442,6 +4188,7 @@ impl Store {
                     new_id,
                     serde_json::to_string(&supersedes)?,
                     now,
+                    mutation_sequence,
                 ],
             )?;
         }
@@ -3460,20 +4207,22 @@ impl Store {
         now: &str,
     ) -> Result<Option<MemoryRecord>> {
         let mut conn = self.conn()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !self.scoped_record_exists(&tx, id, profile_id, Some(workspace_id))? {
             tx.commit()?;
             return Ok(None);
         }
+        let mutation_sequence = next_active_memory_mutation_sequence(&tx)?;
         tx.execute(
             "UPDATE memory_records
              SET temporal_state = 'invalidated',
                  invalidated_at = ?4,
                  valid_until = COALESCE(valid_until, ?4),
                  historical_reason = ?5,
-                 updated_at = ?4
+                 updated_at = ?4,
+                 active_memory_mutation_sequence = ?6
              WHERE profile_id = ?1 AND workspace_id = ?2 AND id = ?3",
-            params![profile_id, workspace_id, id, now, reason],
+            params![profile_id, workspace_id, id, now, reason, mutation_sequence],
         )?;
         tx.commit()?;
         drop(conn);
@@ -3716,7 +4465,7 @@ impl Store {
     /// Filtered listing without text search (used by export and recall
     /// candidate gathering).
     pub fn query_records(&self, query: &RecordQuery) -> Result<Vec<MemoryRecord>> {
-        self.query_records_with_end(query, None)
+        self.query_records_with_end(query, None, false)
     }
 
     /// Filtered listing with an inclusive upper timestamp for bounded Dream
@@ -3726,13 +4475,14 @@ impl Store {
         query: &RecordQuery,
         until: &str,
     ) -> Result<Vec<MemoryRecord>> {
-        self.query_records_with_end(query, Some(until))
+        self.query_records_with_end(query, Some(until), false)
     }
 
-    fn query_records_with_end(
+    pub(crate) fn query_records_with_end(
         &self,
         query: &RecordQuery,
         until: Option<&str>,
+        exact_repo: bool,
     ) -> Result<Vec<MemoryRecord>> {
         let conn = self.conn()?;
         let mut sql = format!("SELECT {RECORD_COLS} FROM memory_records WHERE 1=1");
@@ -3749,6 +4499,8 @@ impl Store {
         if let Some(r) = &query.repo_id {
             sql.push_str(" AND repo_id = ?");
             args.push(Box::new(r.clone()));
+        } else if exact_repo {
+            sql.push_str(" AND repo_id IS NULL");
         }
         if let Some(t) = &query.record_type {
             sql.push_str(" AND type = ?");
@@ -3931,6 +4683,10 @@ impl Store {
 
     pub fn insert_checkpoint(&self, cp: &Checkpoint) -> Result<()> {
         let conn = self.conn()?;
+        Self::insert_checkpoint_on(&conn, cp)
+    }
+
+    pub(crate) fn insert_checkpoint_on(conn: &rusqlite::Connection, cp: &Checkpoint) -> Result<()> {
         conn.execute(
             "INSERT INTO checkpoints(
                 id, session_id, profile_id, workspace_id, repo_id, summary,
@@ -3987,7 +4743,7 @@ impl Store {
     }
 
     /// Deterministic checkpoint listing for Dream preview evidence gathering.
-    pub fn dream_checkpoints(
+    pub(crate) fn dream_checkpoints(
         &self,
         profile_id: &str,
         workspace_id: &str,
@@ -3995,6 +4751,7 @@ impl Store {
         since: Option<&str>,
         until: Option<&str>,
         limit: usize,
+        exact_repo: bool,
     ) -> Result<Vec<Checkpoint>> {
         let conn = self.conn()?;
         let mut sql = "SELECT id, session_id, profile_id, workspace_id, repo_id, summary,
@@ -4010,6 +4767,8 @@ impl Store {
         if let Some(repo_id) = repo_id {
             sql.push_str(" AND repo_id = ?");
             args.push(Box::new(repo_id.to_string()));
+        } else if exact_repo {
+            sql.push_str(" AND repo_id IS NULL");
         }
         if let Some(since) = since {
             sql.push_str(" AND created_at >= ?");
@@ -4038,6 +4797,10 @@ impl Store {
 
     pub fn insert_conclusion(&self, c: &Conclusion) -> Result<()> {
         let conn = self.conn()?;
+        Self::insert_conclusion_on(&conn, c)
+    }
+
+    pub(crate) fn insert_conclusion_on(conn: &rusqlite::Connection, c: &Conclusion) -> Result<()> {
         conn.execute(
             "INSERT INTO conclusions(id, profile_id, workspace_id, repo_id, target, content, source_id, created_at, metadata)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
@@ -4057,7 +4820,7 @@ impl Store {
     }
 
     /// Deterministic conclusion listing for Dream preview evidence gathering.
-    pub fn dream_conclusions(
+    pub(crate) fn dream_conclusions(
         &self,
         profile_id: &str,
         workspace_id: &str,
@@ -4065,6 +4828,7 @@ impl Store {
         since: Option<&str>,
         until: Option<&str>,
         limit: usize,
+        exact_repo: bool,
     ) -> Result<Vec<Conclusion>> {
         let conn = self.conn()?;
         let mut sql =
@@ -4079,6 +4843,8 @@ impl Store {
         if let Some(repo_id) = repo_id {
             sql.push_str(" AND repo_id = ?");
             args.push(Box::new(repo_id.to_string()));
+        } else if exact_repo {
+            sql.push_str(" AND repo_id IS NULL");
         }
         if let Some(since) = since {
             sql.push_str(" AND created_at >= ?");
@@ -4123,7 +4889,7 @@ impl Store {
     }
 
     /// Deterministic visible-turn listing for Dream preview evidence gathering.
-    pub fn dream_visible_turns(
+    pub(crate) fn dream_visible_turns(
         &self,
         profile_id: &str,
         workspace_id: &str,
@@ -4131,6 +4897,7 @@ impl Store {
         since: Option<&str>,
         until: Option<&str>,
         limit: usize,
+        exact_repo: bool,
     ) -> Result<Vec<VisibleTurn>> {
         let conn = self.conn()?;
         let mut sql = "SELECT t.id, t.session_id, t.actor, t.content, t.created_at, t.metadata
@@ -4145,6 +4912,8 @@ impl Store {
         if let Some(repo_id) = repo_id {
             sql.push_str(" AND s.repo_id = ?");
             args.push(Box::new(repo_id.to_string()));
+        } else if exact_repo {
+            sql.push_str(" AND s.repo_id IS NULL");
         }
         if let Some(since) = since {
             sql.push_str(" AND t.created_at >= ?");
@@ -4216,8 +4985,28 @@ impl Store {
         thread_id: Option<&str>,
         source: &str,
     ) -> Result<()> {
-        let now = ids::now_rfc3339();
         let conn = self.conn()?;
+        Self::ensure_session_on(
+            &conn,
+            session_id,
+            profile_id,
+            workspace_id,
+            repo_id,
+            thread_id,
+            source,
+        )
+    }
+
+    pub(crate) fn ensure_session_on(
+        conn: &rusqlite::Connection,
+        session_id: &str,
+        profile_id: &str,
+        workspace_id: &str,
+        repo_id: Option<&str>,
+        thread_id: Option<&str>,
+        source: &str,
+    ) -> Result<()> {
+        let now = ids::now_rfc3339();
         conn.execute(
             "INSERT INTO sessions(id, profile_id, workspace_id, repo_id, thread_id, source, started_at, ended_at, metadata)
              VALUES (?1,?2,?3,?4,?5,?6,?7,NULL,'{}')
@@ -4269,15 +5058,18 @@ impl Store {
                 "SELECT run_id, status, completed_at, watermark_after, error
                  FROM dream_runs
                  WHERE kind = 'scheduled'
-                 ORDER BY started_at DESC, run_id DESC
+                 ORDER BY started_at DESC, rowid DESC
                  LIMIT 1",
                 [],
                 |row| {
+                    let watermark_after = row.get::<_, Option<String>>(3)?.map(|state| {
+                        crate::dream::scheduler_cursor_completed_watermark(&state).unwrap_or(state)
+                    });
                     Ok(ScheduledDreamRunSummary {
                         run_id: row.get(0)?,
                         status: row.get(1)?,
                         completed_at: row.get(2)?,
-                        watermark_after: row.get(3)?,
+                        watermark_after,
                         error: row.get(4)?,
                     })
                 },
@@ -4292,6 +5084,21 @@ impl Store {
         workspace_id: &str,
         repo_id: Option<&str>,
     ) -> Result<Option<String>> {
+        Ok(self
+            .scheduled_dream_cursor(profile_id, workspace_id, repo_id)?
+            .map(|cursor| {
+                crate::dream::scheduler_cursor_completed_watermark(&cursor).unwrap_or(cursor)
+            }))
+    }
+
+    /// Return the persisted scheduler state, including any private keyset
+    /// cursor used to resume or deduplicate a completed scan.
+    pub fn scheduled_dream_cursor(
+        &self,
+        profile_id: &str,
+        workspace_id: &str,
+        repo_id: Option<&str>,
+    ) -> Result<Option<String>> {
         let conn = self.conn()?;
         let result = if let Some(repo_id) = repo_id {
             conn.query_row(
@@ -4300,7 +5107,7 @@ impl Store {
                  WHERE kind = 'scheduled' AND status IN ('ok', 'ok_with_limits')
                    AND watermark_after IS NOT NULL
                    AND profile_id = ?1 AND workspace_id = ?2 AND repo_id = ?3
-                 ORDER BY completed_at DESC, run_id DESC
+                 ORDER BY completed_at DESC, rowid DESC
                  LIMIT 1",
                 params![profile_id, workspace_id, repo_id],
                 |row| row.get(0),
@@ -4313,7 +5120,7 @@ impl Store {
                  WHERE kind = 'scheduled' AND status IN ('ok', 'ok_with_limits')
                    AND watermark_after IS NOT NULL
                    AND profile_id = ?1 AND workspace_id = ?2 AND repo_id IS NULL
-                 ORDER BY completed_at DESC, run_id DESC
+                 ORDER BY completed_at DESC, rowid DESC
                  LIMIT 1",
                 params![profile_id, workspace_id],
                 |row| row.get(0),
@@ -4608,47 +5415,21 @@ impl Store {
         reason: &str,
         context: &str,
     ) -> Result<()> {
-        let now = ids::now_rfc3339();
-        let id = ids::new_id("pol");
         let conn = self.conn()?;
-        conn.execute(
-            "INSERT INTO policy_events(id, profile_id, workspace_id, kind, code, reason, context, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![id, profile_id, workspace_id, kind, code, reason, context, now],
-        )?;
-        Ok(())
+        Self::record_policy_event_in_transaction(
+            &conn,
+            profile_id,
+            workspace_id,
+            kind,
+            code,
+            reason,
+            context,
+        )
     }
 
     pub fn record_evidence_ledger(&self, entry: &EvidenceLedgerEntry) -> Result<()> {
-        let now = ids::now_rfc3339();
-        let id = ids::new_id("led");
-        let event_key = evidence_ledger_event_key(entry);
         let conn = self.conn()?;
-        conn.execute(
-            "INSERT OR IGNORE INTO evidence_ledger(
-                id, event_key, profile_id, workspace_id, repo_id, subject_key,
-                source_kind, source_id, source_path, source_hash, safe_summary,
-                policy_state, created_at, trust_state, trust_score, metadata
-             )
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'trusted',1.0,?14)",
-            params![
-                id,
-                event_key,
-                &entry.profile_id,
-                &entry.workspace_id,
-                &entry.repo_id,
-                &entry.subject_key,
-                &entry.source_kind,
-                &entry.source_id,
-                &entry.source_path,
-                &entry.source_hash,
-                &entry.safe_summary,
-                &entry.policy_state,
-                now,
-                entry.metadata.to_string(),
-            ],
-        )?;
-        Ok(())
+        Self::record_evidence_ledger_in_transaction(&conn, entry)
     }
 
     /// List evidence rows for a source scope. Callers must apply portability
@@ -4897,6 +5678,99 @@ fn is_safe_identifier(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn saved_scheduler_rowid_highwater(conn: &rusqlite::Connection) -> Result<i64> {
+    fn visit(value: &Value, key: Option<&str>, highwater: &mut i64) {
+        match value {
+            Value::Number(number)
+                if matches!(
+                    key,
+                    Some(
+                        "rowid"
+                            | "visible_turns"
+                            | "conclusions"
+                            | "checkpoints"
+                            | "imported_memories"
+                            | "active_memory_records"
+                    )
+                ) =>
+            {
+                if let Some(value) = number.as_i64() {
+                    *highwater = (*highwater).max(value);
+                }
+            }
+            Value::Number(_) => {}
+            Value::Array(values) => {
+                for value in values {
+                    visit(value, None, highwater);
+                }
+            }
+            Value::Object(values) => {
+                for (key, value) in values {
+                    visit(value, Some(key), highwater);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::String(_) => {}
+        }
+    }
+
+    let mut highwater = 0;
+    let mut statement =
+        conn.prepare("SELECT watermark_after FROM dream_runs WHERE watermark_after IS NOT NULL")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        let watermark = row?;
+        let Some(json_start) = watermark.find('{') else {
+            continue;
+        };
+        if let Ok(value) = serde_json::from_str::<Value>(&watermark[json_start..]) {
+            visit(&value, None, &mut highwater);
+        }
+    }
+    Ok(highwater)
+}
+
+/// Installs stable scheduler row IDs once, while holding SQLite's write lock.
+/// The saved-cursor scan and high-water seed share the transaction with the
+/// backfill and triggers so concurrent inserts cannot receive IDs below an
+/// already-persisted cursor. The marker avoids rescanning dream history on
+/// ordinary store opens.
+fn migrate_scheduler_source_rowids(conn: &mut rusqlite::Connection) -> Result<()> {
+    migrate_scheduler_source_rowids_with_hook(conn, || {})
+}
+
+fn migrate_scheduler_source_rowids_with_hook(
+    conn: &mut rusqlite::Connection,
+    after_install: impl FnOnce(),
+) -> Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let already_migrated: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM schema_meta WHERE key = ?1
+        )",
+        params![SCHEDULER_SOURCE_ROWIDS_MIGRATION_KEY],
+        |row| row.get(0),
+    )?;
+
+    if !already_migrated {
+        tx.execute_batch(MIGRATION_SCHEDULER_NONREUSABLE_SOURCE_ROWIDS)?;
+        after_install();
+        let saved_scheduler_frontier = saved_scheduler_rowid_highwater(&tx)?;
+        tx.execute(
+            "UPDATE scheduler_source_rowid_counter
+             SET sequence = MAX(sequence, ?1)
+             WHERE singleton = 1",
+            params![saved_scheduler_frontier],
+        )?;
+        tx.execute(
+            "INSERT INTO schema_meta(key, value) VALUES (?1, '1')",
+            params![SCHEDULER_SOURCE_ROWIDS_MIGRATION_KEY],
+        )?;
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
 fn evidence_ledger_event_key(entry: &EvidenceLedgerEntry) -> String {
     ids::sha256_hex(
         format!(
@@ -5138,6 +6012,20 @@ fn normalized_trust_value(value: &str) -> String {
     value.trim().to_ascii_lowercase().replace('-', "_")
 }
 
+fn next_active_memory_mutation_sequence(tx: &rusqlite::Transaction<'_>) -> Result<i64> {
+    tx.execute(
+        "UPDATE active_memory_mutation_counter
+         SET sequence = sequence + 1
+         WHERE singleton = 1",
+        [],
+    )?;
+    Ok(tx.query_row(
+        "SELECT sequence FROM active_memory_mutation_counter WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 fn ensure_column(
     conn: &rusqlite::Connection,
     table: &str,
@@ -5161,7 +6049,7 @@ fn ensure_column(
 // Row mappers and SQL helpers
 // ----------------------------------------------------------------------
 
-const RECORD_COLS: &str = "id, profile_id, workspace_id, repo_id, subject_id, episode_id, scope, type, content, related_files, tags, sensitivity, portability, confidence, source_ids, content_hash, supersedes, created_at, updated_at, last_used_at, archived, trust_state, trust_score, quarantine_reason, quarantined_at, promoted_at, valid_from, valid_until, observed_at, invalidated_at, superseded_by, historical_reason, temporal_state, metadata";
+pub(crate) const RECORD_COLS: &str = "id, profile_id, workspace_id, repo_id, subject_id, episode_id, scope, type, content, related_files, tags, sensitivity, portability, confidence, source_ids, content_hash, supersedes, created_at, updated_at, last_used_at, archived, trust_state, trust_score, quarantine_reason, quarantined_at, promoted_at, valid_from, valid_until, observed_at, invalidated_at, superseded_by, historical_reason, temporal_state, metadata";
 const SUBJECT_COLS: &str =
     "id, profile_id, workspace_id, subject_key, kind, display_name, created_at, updated_at, metadata";
 const SUBJECT_COLS_S: &str =
@@ -5423,7 +6311,7 @@ fn validate_relation(relation: &Relation) -> Result<()> {
     Ok(())
 }
 
-fn row_to_record(row: &Row) -> rusqlite::Result<MemoryRecord> {
+pub(crate) fn row_to_record(row: &Row) -> rusqlite::Result<MemoryRecord> {
     Ok(MemoryRecord {
         id: row.get(0)?,
         profile_id: row.get(1)?,
@@ -5647,6 +6535,97 @@ mod tests {
 
     fn mem_store() -> Store {
         Store::open(":memory:").expect("open in-memory store")
+    }
+
+    #[test]
+    fn scheduler_rowid_migration_blocks_writes_until_cursor_highwater_is_seeded() {
+        let temp = tempfile::TempDir::new().expect("temporary directory");
+        let db_path = temp.path().join("scheduler-rowid-atomic.db");
+        let store = Store::open(&db_path).expect("initial store");
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO dream_runs(
+                        run_id, profile_id, workspace_id, mode, kind, status,
+                        started_at, watermark_after
+                    ) VALUES ('synthetic-cursor', 'personal', 'workspace', 'preview', 'scheduled',
+                              'ok', '2030-01-01T00:00:00Z',
+                              'dream-cursor-v1:{\"upper_rowids\":{\"visible_turns\":500}}')",
+                    [],
+                )?;
+                tx.execute_batch(
+                    "DROP TRIGGER visible_turns_scheduler_rowid_insert;
+                     DROP TRIGGER visible_turns_scheduler_rowid_delete;
+                     DROP TRIGGER conclusions_scheduler_rowid_insert;
+                     DROP TRIGGER conclusions_scheduler_rowid_delete;
+                     DROP TRIGGER checkpoints_scheduler_rowid_insert;
+                     DROP TRIGGER checkpoints_scheduler_rowid_delete;
+                     DROP TRIGGER memory_sources_scheduler_rowid_insert;
+                     DROP TRIGGER memory_sources_scheduler_rowid_delete;
+                     DROP TRIGGER memory_records_scheduler_rowid_insert;
+                     DROP TRIGGER memory_records_scheduler_rowid_delete;
+                     DROP TABLE scheduler_source_rowids;
+                     DROP TABLE scheduler_source_rowid_counter;
+                     DELETE FROM schema_meta
+                     WHERE key = 'scheduler_source_rowids_migrated';",
+                )?;
+                Ok(())
+            })
+            .expect("prepare a synthetic pre-migration database");
+        drop(store);
+
+        let mut migration_conn = rusqlite::Connection::open(&db_path).expect("migration db");
+        let concurrent_writer = rusqlite::Connection::open(&db_path).expect("writer db");
+        concurrent_writer
+            .execute_batch("PRAGMA busy_timeout = 0;")
+            .expect("make the competing write fail immediately");
+        let mut concurrent_insert = None;
+
+        migrate_scheduler_source_rowids_with_hook(&mut migration_conn, || {
+            concurrent_insert = Some(concurrent_writer.execute(
+                "INSERT INTO visible_turns(id, session_id, actor, content, created_at)
+                 VALUES ('concurrent-synthetic', 'synthetic-session', 'user', 'synthetic',
+                         '2029-12-31T23:59:30Z')",
+                [],
+            ));
+        })
+        .expect("atomically migrate scheduler row IDs");
+
+        let blocked = concurrent_insert
+            .expect("migration hook attempted the concurrent insert")
+            .expect_err("the migration's immediate transaction must hold the write lock");
+        assert!(
+            matches!(
+                blocked,
+                rusqlite::Error::SqliteFailure(ref error, _)
+                    if matches!(
+                        error.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    )
+            ),
+            "expected a SQLite busy/locked error, got {blocked}"
+        );
+
+        concurrent_writer
+            .execute(
+                "INSERT INTO visible_turns(id, session_id, actor, content, created_at)
+                 VALUES ('concurrent-synthetic', 'synthetic-session', 'user', 'synthetic',
+                         '2029-12-31T23:59:30Z')",
+                [],
+            )
+            .expect("write succeeds after migration commits");
+        let scheduler_rowid = concurrent_writer
+            .query_row(
+                "SELECT scheduler_rowid FROM scheduler_source_rowids
+                 WHERE stream = 'visible_turns' AND source_key = 'concurrent-synthetic'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("read concurrent row's stable scheduler ID");
+        assert!(
+            scheduler_rowid > 500,
+            "post-migration writes must sort after the saved cursor high-water"
+        );
     }
 
     #[test]
