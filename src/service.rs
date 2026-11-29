@@ -6,6 +6,7 @@
 //! are orchestrated. Keeping it transport-agnostic lets the CLI exercise the
 //! exact same code paths as HTTP.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 use std::time::Instant;
@@ -117,6 +118,79 @@ fn governed_deterministic_policy(profile: &Profile) -> ConsolidationPolicy {
         semantic_validation: false,
         legacy_metadata: None,
     }
+}
+
+fn reviewed_deterministic_policy(profile: &Profile) -> ConsolidationPolicy {
+    let mut policy = governed_deterministic_policy(profile);
+    policy.mode = ConsolidationMode::Reviewed;
+    policy
+}
+
+fn governed_deterministic_candidate(
+    policy: &ConsolidationPolicy,
+    profile: &Profile,
+    candidate: &DreamCandidate,
+) -> (ConsolidationCandidate, ConsolidationDecision) {
+    let identity = (
+        &candidate.action,
+        &candidate.proposed_type,
+        &candidate.subject_key,
+        &candidate.content,
+        &candidate.supersedes,
+    );
+    let candidate_id = ids::sha256_hex(
+        &serde_json::to_vec(&identity).expect("deterministic candidate identity is serializable"),
+    );
+    let proposal = ConsolidationCandidate {
+        candidate_id,
+        output_digest: ids::sha256_hex(candidate.content.as_bytes()),
+        claim: candidate.content.clone(),
+        claim_class: candidate.proposed_type.clone(),
+        subject: candidate.subject_key.clone(),
+        inferred: false,
+        source_ids: candidate.evidence_ids.clone(),
+        supporting_spans: vec![candidate.content.clone()],
+        supersedes: candidate.supersedes.clone(),
+        temporal_state: Some(candidate.state.clone()),
+        valid_until: candidate.valid_until.clone(),
+        historical_reason: candidate.historical_reason.clone(),
+    };
+    let evidence = candidate
+        .evidence_refs
+        .iter()
+        .flat_map(|source| {
+            let roots = if source.root_ids.is_empty() {
+                vec![source.id.clone()]
+            } else {
+                source.root_ids.clone()
+            };
+            let subject = proposal.subject.clone();
+            roots
+                .into_iter()
+                .map(move |id| crate::consolidation::policy::EvidenceDescriptor {
+                    root_id: id.clone(),
+                    id,
+                    source_class: "deterministic_dream".to_string(),
+                    actor: source.actor.clone().unwrap_or_default(),
+                    subject: subject.clone(),
+                    content: source
+                        .content
+                        .clone()
+                        .unwrap_or_else(|| candidate.content.clone()),
+                    supporting_span: Some(candidate.content.clone()),
+                })
+        })
+        .collect::<Vec<_>>();
+    let decision = crate::consolidation::policy::evaluate_candidate(
+        policy,
+        profile.as_str(),
+        &proposal,
+        &evidence,
+        &[],
+        &[],
+        None,
+    );
+    (proposal, decision)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -912,155 +986,234 @@ impl Service {
     // ------------------------------------------------------------------
 
     pub fn conclusions(&self, req: ConclusionsRequest) -> Result<ConclusionsResponse> {
+        self.conclusions_for_operation(req, None)
+    }
+
+    pub(crate) fn conclusions_for_operation(
+        &self,
+        mut req: ConclusionsRequest,
+        operation: Option<&crate::store::NativeWriteOperation<'_>>,
+    ) -> Result<ConclusionsResponse> {
         let profile = self.resolve_profile(&req.profile)?;
         let workspace = self.resolve_workspace(&req.workspace);
-        let repo_id = self.register_repo(&req.repo)?;
-        self.store.ensure_workspace(profile.as_str(), &workspace)?;
+        let repo = req
+            .repo
+            .as_ref()
+            .filter(|repo| !repo.repo_id.trim().is_empty())
+            .map(screen_repo_identity)
+            .transpose()?;
+        let repo_id = repo.as_ref().map(|repo| repo.repo_id.clone());
+        req.target.get_or_insert_with(|| "user".to_string());
+        let (response, committed) = self.store.native_write(
+            operation,
+            "conclusions",
+            (profile.as_str(), &workspace, repo_id.as_deref()),
+            &req,
+            |tx| {
+                Self::ensure_native_write_scope(tx, profile, &workspace, repo.as_ref())?;
+                let target = req.target.clone().unwrap_or_else(|| "user".to_string());
+                if !matches!(target.as_str(), "user" | "assistant") {
+                    return Err(Error::invalid_request("target must be user or assistant"));
+                }
+                let metadata =
+                    screen_optional_json_metadata("conclusions.metadata", &req.metadata)?;
+                let conclusions = req
+                    .conclusions
+                    .as_ref()
+                    .ok_or_else(|| Error::invalid_request("conclusions is required"))?;
+                let forced_type = match &req.record_type {
+                    Some(t) => Some(
+                        RecordType::parse(t)
+                            .ok_or_else(|| Error::invalid_request(format!("unknown type '{t}'")))?,
+                    ),
+                    None => None,
+                };
 
-        let target = req.target.clone().unwrap_or_else(|| "user".to_string());
-        if !matches!(target.as_str(), "user" | "assistant") {
-            return Err(Error::invalid_request("target must be user or assistant"));
-        }
-        let metadata = screen_optional_json_metadata("conclusions.metadata", &req.metadata)?;
-        let conclusions = req
-            .conclusions
-            .ok_or_else(|| Error::invalid_request("conclusions is required"))?;
-        let forced_type = match &req.record_type {
-            Some(t) => Some(
-                RecordType::parse(t)
-                    .ok_or_else(|| Error::invalid_request(format!("unknown type '{t}'")))?,
-            ),
-            None => None,
-        };
+                let mut created = Vec::new();
+                let mut record_ids = Vec::new();
+                let mut rejected = Vec::new();
 
-        let mut created = Vec::new();
-        let mut record_ids = Vec::new();
-        let mut rejected = Vec::new();
+                for raw in conclusions {
+                    let decision = policy::screen_content(raw, self.config.max_record_chars);
+                    let content = match decision {
+                        PolicyDecision::Accept(c) => c,
+                        PolicyDecision::Reject { code, reason } => {
+                            let summary =
+                                ledger_safe_summary(&format!("rejected conclusion: {reason}"));
+                            let source_hash = ledger_hash(&[
+                                profile.as_str(),
+                                &workspace,
+                                repo_id.as_deref().unwrap_or(""),
+                                target.as_str(),
+                                code.as_str(),
+                                &ids::sha256_hex(raw.as_bytes()),
+                            ]);
+                            Store::record_evidence_ledger_in_transaction(
+                                tx,
+                                &EvidenceLedgerEntry {
+                                    profile_id: profile.as_str().to_string(),
+                                    workspace_id: workspace.clone(),
+                                    repo_id: repo_id.clone(),
+                                    subject_key: None,
+                                    source_kind: "conclusion".to_string(),
+                                    source_id: None,
+                                    source_path: Some(format!(
+                                        "conclusion:{}:{code}",
+                                        target.clone()
+                                    )),
+                                    source_hash,
+                                    safe_summary: summary,
+                                    policy_state: code.clone(),
+                                    metadata: json!({
+                                        "target": target.clone(),
+                                        "reason": reason,
+                                        "code": code,
+                                    }),
+                                },
+                            )?;
+                            rejected.push(ConclusionRejection {
+                                content: redact_for_echo(raw),
+                                reason: reason.clone(),
+                                code: code.clone(),
+                            });
+                            Store::record_policy_event_in_transaction(
+                                tx,
+                                Some(profile.as_str()),
+                                Some(&workspace),
+                                "rejected_conclusion",
+                                &code,
+                                &reason,
+                                "conclusions",
+                            )?;
+                            continue;
+                        }
+                    };
 
-        for raw in conclusions {
-            let decision = policy::screen_content(&raw, self.config.max_record_chars);
-            let content = match decision {
-                PolicyDecision::Accept(c) => c,
-                PolicyDecision::Reject { code, reason } => {
-                    let summary = ledger_safe_summary(&format!("rejected conclusion: {reason}"));
-                    let source_hash = ledger_hash(&[
-                        profile.as_str(),
-                        &workspace,
-                        repo_id.as_deref().unwrap_or(""),
-                        target.as_str(),
-                        code.as_str(),
-                        &ids::sha256_hex(raw.as_bytes()),
-                    ]);
-                    let _ = self.store.record_evidence_ledger(&EvidenceLedgerEntry {
+                    // Persist the conclusion entity.
+                    let conclusion = Conclusion {
+                        id: ids::new_id("concl"),
                         profile_id: profile.as_str().to_string(),
                         workspace_id: workspace.clone(),
                         repo_id: repo_id.clone(),
-                        subject_key: None,
-                        source_kind: "conclusion".to_string(),
+                        target: target.clone(),
+                        content: content.clone(),
                         source_id: None,
-                        source_path: Some(format!("conclusion:{}:{code}", target.clone())),
-                        source_hash,
-                        safe_summary: summary,
-                        policy_state: code.clone(),
-                        metadata: json!({
-                            "target": target.clone(),
-                            "reason": reason,
-                            "code": code,
-                        }),
-                    });
-                    rejected.push(ConclusionRejection {
-                        content: redact_for_echo(&raw),
-                        reason: reason.clone(),
-                        code: code.clone(),
-                    });
-                    Metrics::incr(&self.metrics.writeback_rejected);
-                    let _ = self.store.record_policy_event(
-                        Some(profile.as_str()),
-                        Some(&workspace),
-                        "rejected_conclusion",
-                        &code,
-                        &reason,
-                        "conclusions",
+                        created_at: ids::now_rfc3339(),
+                        metadata: metadata.clone().unwrap_or(Value::Null),
+                    };
+                    Store::insert_conclusion_on(tx, &conclusion)?;
+                    created.push(conclusion.id.clone());
+
+                    // Conclusions become memory records (SPEC §6.5).
+                    let mut class = policy::classify(&content, profile, repo_id.is_some());
+                    if let Some(t) = forced_type {
+                        class.record_type = t;
+                    }
+                    let content_hash = ids::content_hash(
+                        profile.as_str(),
+                        &workspace,
+                        repo_id.as_deref(),
+                        class.record_type.as_str(),
+                        class.scope.as_str(),
+                        &content,
                     );
-                    continue;
+                    let new = NewRecord {
+                        profile_id: profile.as_str().to_string(),
+                        workspace_id: workspace.clone(),
+                        repo_id: repo_id.clone(),
+                        subject_id: None,
+                        episode_id: None,
+                        scope: class.scope,
+                        record_type: class.record_type,
+                        content,
+                        related_files: class.related_files,
+                        tags: class.tags,
+                        sensitivity: class.sensitivity,
+                        portability: class.portability,
+                        confidence: class.confidence,
+                        source_ids: vec![],
+                        content_hash: ids::sha256_hex(&serde_json::to_vec(&(
+                            "conclusion",
+                            &target,
+                            &content_hash,
+                        ))?),
+                        supersedes: vec![],
+                        metadata: conclusion_record_metadata(
+                            &conclusion.id,
+                            &target,
+                            metadata.as_ref(),
+                        ),
+                    };
+                    match Store::upsert_record_in_transaction(
+                        tx,
+                        &new,
+                        Some((&target, &content_hash)),
+                    )? {
+                        crate::store::UpsertOutcome::Created(id) => record_ids.push(id),
+                        crate::store::UpsertOutcome::Skipped(id) if operation.is_some() => {
+                            record_ids.push(id)
+                        }
+                        crate::store::UpsertOutcome::Skipped(_) => {}
+                    }
+                    Store::record_evidence_ledger_in_transaction(
+                        tx,
+                        &EvidenceLedgerEntry {
+                            profile_id: profile.as_str().to_string(),
+                            workspace_id: workspace.clone(),
+                            repo_id: repo_id.clone(),
+                            subject_key: None,
+                            source_kind: "conclusion".to_string(),
+                            source_id: Some(conclusion.id.clone()),
+                            source_path: Some(format!("conclusion:{}", conclusion.id)),
+                            source_hash: content_hash,
+                            safe_summary: ledger_safe_summary(&new.content),
+                            policy_state: "accepted".to_string(),
+                            metadata: json!({
+                                "target": target.clone(),
+                                "conclusion_id": conclusion.id,
+                                "record_type": class.record_type.as_str(),
+                            }),
+                        },
+                    )?;
                 }
-            };
 
-            // Persist the conclusion entity.
-            let conclusion = Conclusion {
-                id: ids::new_id("concl"),
-                profile_id: profile.as_str().to_string(),
-                workspace_id: workspace.clone(),
-                repo_id: repo_id.clone(),
-                target: target.clone(),
-                content: content.clone(),
-                source_id: None,
-                created_at: ids::now_rfc3339(),
-                metadata: metadata.clone().unwrap_or(Value::Null),
-            };
-            self.store.insert_conclusion(&conclusion)?;
-            created.push(conclusion.id.clone());
-
-            // Conclusions become memory records (SPEC §6.5).
-            let mut class = policy::classify(&content, profile, repo_id.is_some());
-            if let Some(t) = forced_type {
-                class.record_type = t;
+                Ok(ConclusionsResponse {
+                    created,
+                    record_ids,
+                    rejected,
+                })
+            },
+        )?;
+        if committed {
+            for _ in &response.created {
+                Metrics::incr(&self.metrics.writeback_accepted);
             }
-            let content_hash = ids::content_hash(
-                profile.as_str(),
-                &workspace,
-                repo_id.as_deref(),
-                class.record_type.as_str(),
-                class.scope.as_str(),
-                &content,
-            );
-            let new = NewRecord {
-                profile_id: profile.as_str().to_string(),
-                workspace_id: workspace.clone(),
-                repo_id: repo_id.clone(),
-                subject_id: None,
-                episode_id: None,
-                scope: class.scope,
-                record_type: class.record_type,
-                content,
-                related_files: class.related_files,
-                tags: class.tags,
-                sensitivity: class.sensitivity,
-                portability: class.portability,
-                confidence: class.confidence,
-                source_ids: vec![],
-                content_hash: content_hash.clone(),
-                supersedes: vec![],
-                metadata: conclusion_record_metadata(&conclusion.id, &target, metadata.as_ref()),
-            };
-            if let crate::store::UpsertOutcome::Created(id) = self.store.upsert_record(&new)? {
-                record_ids.push(id);
+            for _ in &response.rejected {
+                Metrics::incr(&self.metrics.writeback_rejected);
             }
-            self.store.record_evidence_ledger(&EvidenceLedgerEntry {
-                profile_id: profile.as_str().to_string(),
-                workspace_id: workspace.clone(),
-                repo_id: repo_id.clone(),
-                subject_key: None,
-                source_kind: "conclusion".to_string(),
-                source_id: Some(conclusion.id.clone()),
-                source_path: Some(format!("conclusion:{}", conclusion.id)),
-                source_hash: content_hash,
-                safe_summary: ledger_safe_summary(&new.content),
-                policy_state: "accepted".to_string(),
-                metadata: json!({
-                    "target": target.clone(),
-                    "conclusion_id": conclusion.id,
-                    "record_type": class.record_type.as_str(),
-                }),
-            })?;
-            Metrics::incr(&self.metrics.writeback_accepted);
         }
+        Ok(response)
+    }
 
-        Ok(ConclusionsResponse {
-            created,
-            record_ids,
-            rejected,
-        })
+    fn ensure_native_write_scope(
+        tx: &rusqlite::Transaction<'_>,
+        profile: Profile,
+        workspace: &str,
+        repo: Option<&RepoIdentity>,
+    ) -> Result<()> {
+        Store::ensure_workspace_in_transaction(tx, profile.as_str(), workspace)?;
+        if let Some(repo) = repo {
+            Store::ensure_repo_on(
+                tx,
+                &repo.repo_id,
+                repo.root.as_deref(),
+                repo.remote.as_deref(),
+                repo.branch.as_deref(),
+                repo.commit.as_deref(),
+                repo.is_git,
+            )?;
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -1500,167 +1653,215 @@ impl Service {
     // ------------------------------------------------------------------
 
     pub fn checkpoint(&self, req: CheckpointRequest) -> Result<CheckpointResponse> {
+        self.checkpoint_for_operation(req, None)
+    }
+
+    pub(crate) fn checkpoint_for_operation(
+        &self,
+        req: CheckpointRequest,
+        operation: Option<&crate::store::NativeWriteOperation<'_>>,
+    ) -> Result<CheckpointResponse> {
         let profile = self.resolve_profile(&req.profile)?;
         let workspace = self.resolve_workspace(&req.workspace);
-        let repo_id = self.register_repo(&req.repo)?;
-        self.store.ensure_workspace(profile.as_str(), &workspace)?;
+        let repo = req
+            .repo
+            .as_ref()
+            .filter(|repo| !repo.repo_id.trim().is_empty())
+            .map(screen_repo_identity)
+            .transpose()?;
+        let repo_id = repo.as_ref().map(|repo| repo.repo_id.clone());
+        let (response, _) = self.store.native_write(
+            operation,
+            "checkpoints",
+            (profile.as_str(), &workspace, repo_id.as_deref()),
+            &req,
+            |tx| {
+                Self::ensure_native_write_scope(tx, profile, &workspace, repo.as_ref())?;
+                let summary = req
+                    .summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::invalid_request("checkpoint summary is required"))?
+                    .to_string();
 
-        let summary = req
-            .summary
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Error::invalid_request("checkpoint summary is required"))?
-            .to_string();
+                // Screen the summary for secrets (checkpoints are durable memory).
+                let summary = match policy::screen_content(&summary, self.config.max_record_chars) {
+                    PolicyDecision::Accept(c) => c,
+                    PolicyDecision::Reject { code, reason } => {
+                        let safe_summary =
+                            ledger_safe_summary(&format!("rejected checkpoint: {reason}"));
+                        let source_hash = ledger_hash(&[
+                            profile.as_str(),
+                            &workspace,
+                            repo_id.as_deref().unwrap_or(""),
+                            code.as_str(),
+                            &ids::sha256_hex(summary.as_bytes()),
+                        ]);
+                        Store::record_evidence_ledger_in_transaction(
+                            tx,
+                            &EvidenceLedgerEntry {
+                                profile_id: profile.as_str().to_string(),
+                                workspace_id: workspace.clone(),
+                                repo_id: repo_id.clone(),
+                                subject_key: None,
+                                source_kind: "checkpoint".to_string(),
+                                source_id: None,
+                                source_path: Some("checkpoint:summary".to_string()),
+                                source_hash,
+                                safe_summary,
+                                policy_state: code.clone(),
+                                metadata: json!({
+                                    "code": code,
+                                    "reason": reason,
+                                }),
+                            },
+                        )?;
+                        Store::record_policy_event_in_transaction(
+                            tx,
+                            Some(profile.as_str()),
+                            Some(&workspace),
+                            "rejected_checkpoint",
+                            &code,
+                            &reason,
+                            "checkpoints",
+                        )?;
+                        return Ok(Err(Error::new(map_code(&code), reason)));
+                    }
+                };
 
-        // Screen the summary for secrets (checkpoints are durable memory).
-        let summary = match policy::screen_content(&summary, self.config.max_record_chars) {
-            PolicyDecision::Accept(c) => c,
-            PolicyDecision::Reject { code, reason } => {
-                let safe_summary = ledger_safe_summary(&format!("rejected checkpoint: {reason}"));
-                let source_hash = ledger_hash(&[
-                    profile.as_str(),
-                    &workspace,
-                    repo_id.as_deref().unwrap_or(""),
-                    code.as_str(),
-                    &ids::sha256_hex(summary.as_bytes()),
-                ]);
-                let _ = self.store.record_evidence_ledger(&EvidenceLedgerEntry {
+                let session_id = req
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| screen_persisted_string("checkpoint.session.id", s))
+                    .transpose()?;
+                let thread_id = req
+                    .session
+                    .as_ref()
+                    .map(|s| {
+                        screen_optional_persisted_string(
+                            "checkpoint.session.thread_id",
+                            &s.thread_id,
+                        )
+                    })
+                    .transpose()?
+                    .flatten();
+                let changed_files =
+                    screen_string_list("checkpoint.changed_files", req.changed_files.clone())?;
+                let decisions = screen_string_list("checkpoint.decisions", req.decisions.clone())?;
+                let blockers = screen_string_list("checkpoint.blockers", req.blockers.clone())?;
+                let next_steps =
+                    screen_string_list("checkpoint.next_steps", req.next_steps.clone())?;
+                let tests_run = screen_string_list("checkpoint.tests_run", req.tests_run.clone())?;
+                let tests_not_run =
+                    screen_string_list("checkpoint.tests_not_run", req.tests_not_run.clone())?;
+                let branch = screen_optional_persisted_string("checkpoint.branch", &req.branch)?;
+                let commit = screen_optional_persisted_string("checkpoint.commit", &req.commit)?;
+                if let Some(sid) = &session_id {
+                    Store::ensure_session_on(
+                        tx,
+                        sid,
+                        profile.as_str(),
+                        &workspace,
+                        repo_id.as_deref(),
+                        thread_id.as_deref(),
+                        "checkpoint",
+                    )?;
+                }
+
+                let checkpoint = Checkpoint {
+                    id: ids::new_id("ckpt"),
+                    session_id,
                     profile_id: profile.as_str().to_string(),
                     workspace_id: workspace.clone(),
                     repo_id: repo_id.clone(),
-                    subject_key: None,
-                    source_kind: "checkpoint".to_string(),
-                    source_id: None,
-                    source_path: Some("checkpoint:summary".to_string()),
-                    source_hash,
-                    safe_summary,
-                    policy_state: code.clone(),
-                    metadata: json!({
-                        "code": code,
-                        "reason": reason,
-                    }),
-                });
-                let _ = self.store.record_policy_event(
-                    Some(profile.as_str()),
-                    Some(&workspace),
-                    "rejected_checkpoint",
-                    &code,
-                    &reason,
-                    "checkpoints",
+                    summary: summary.clone(),
+                    changed_files: changed_files.clone(),
+                    decisions,
+                    blockers,
+                    next_steps,
+                    tests_run,
+                    tests_not_run,
+                    branch,
+                    commit,
+                    created_at: ids::now_rfc3339(),
+                };
+                Store::insert_checkpoint_on(tx, &checkpoint)?;
+                let checkpoint_hash = ids::content_hash(
+                    profile.as_str(),
+                    &workspace,
+                    repo_id.as_deref(),
+                    RecordType::TaskCheckpoint.as_str(),
+                    Scope::Session.as_str(),
+                    &checkpoint.summary,
                 );
-                return Err(Error::new(map_code(&code), reason));
-            }
-        };
+                Store::record_evidence_ledger_in_transaction(
+                    tx,
+                    &EvidenceLedgerEntry {
+                        profile_id: profile.as_str().to_string(),
+                        workspace_id: workspace.clone(),
+                        repo_id: repo_id.clone(),
+                        subject_key: None,
+                        source_kind: "checkpoint".to_string(),
+                        source_id: Some(checkpoint.id.clone()),
+                        source_path: Some(format!("checkpoint:{}", checkpoint.id)),
+                        source_hash: checkpoint_hash.clone(),
+                        safe_summary: ledger_safe_summary(&checkpoint.summary),
+                        policy_state: "accepted".to_string(),
+                        metadata: json!({
+                            "checkpoint_id": checkpoint.id.clone(),
+                            "session_id": checkpoint.session_id.clone(),
+                            "changed_files": checkpoint.changed_files.len(),
+                        }),
+                    },
+                )?;
 
-        let session_id = req
-            .session
-            .as_ref()
-            .and_then(|s| s.id.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| screen_persisted_string("checkpoint.session.id", s))
-            .transpose()?;
-        let thread_id = req
-            .session
-            .as_ref()
-            .map(|s| screen_optional_persisted_string("checkpoint.session.thread_id", &s.thread_id))
-            .transpose()?
-            .flatten();
-        let changed_files = screen_string_list("checkpoint.changed_files", req.changed_files)?;
-        let decisions = screen_string_list("checkpoint.decisions", req.decisions)?;
-        let blockers = screen_string_list("checkpoint.blockers", req.blockers)?;
-        let next_steps = screen_string_list("checkpoint.next_steps", req.next_steps)?;
-        let tests_run = screen_string_list("checkpoint.tests_run", req.tests_run)?;
-        let tests_not_run = screen_string_list("checkpoint.tests_not_run", req.tests_not_run)?;
-        let branch = screen_optional_persisted_string("checkpoint.branch", &req.branch)?;
-        let commit = screen_optional_persisted_string("checkpoint.commit", &req.commit)?;
-        if let Some(sid) = &session_id {
-            self.store.ensure_session(
-                sid,
-                profile.as_str(),
-                &workspace,
-                repo_id.as_deref(),
-                thread_id.as_deref(),
-                "checkpoint",
-            )?;
-        }
+                // Also store a task_checkpoint memory record so recall can surface it as
+                // a fact when checkpoints aren't separately requested.
+                let content_hash = checkpoint_hash;
+                let outcome = Store::upsert_record_in_transaction(
+                    tx,
+                    &NewRecord {
+                        profile_id: profile.as_str().to_string(),
+                        workspace_id: workspace.clone(),
+                        repo_id: repo_id.clone(),
+                        subject_id: None,
+                        episode_id: None,
+                        scope: if repo_id.is_some() {
+                            Scope::Repo
+                        } else {
+                            Scope::Session
+                        },
+                        record_type: RecordType::TaskCheckpoint,
+                        content: summary,
+                        related_files: checkpoint.changed_files.clone(),
+                        tags: vec!["task_checkpoint".to_string()],
+                        sensitivity: default_sensitivity(profile),
+                        portability: Portability::ProfileOnly,
+                        confidence: 0.7,
+                        source_ids: vec![],
+                        content_hash,
+                        supersedes: vec![],
+                        metadata: json!({ "origin": "checkpoint", "checkpoint_id": checkpoint.id }),
+                    },
+                    None,
+                )?;
 
-        let checkpoint = Checkpoint {
-            id: ids::new_id("ckpt"),
-            session_id,
-            profile_id: profile.as_str().to_string(),
-            workspace_id: workspace.clone(),
-            repo_id: repo_id.clone(),
-            summary: summary.clone(),
-            changed_files: changed_files.clone(),
-            decisions,
-            blockers,
-            next_steps,
-            tests_run,
-            tests_not_run,
-            branch,
-            commit,
-            created_at: ids::now_rfc3339(),
-        };
-        self.store.insert_checkpoint(&checkpoint)?;
-        let checkpoint_hash = ids::content_hash(
-            profile.as_str(),
-            &workspace,
-            repo_id.as_deref(),
-            RecordType::TaskCheckpoint.as_str(),
-            Scope::Session.as_str(),
-            &checkpoint.summary,
-        );
-        self.store.record_evidence_ledger(&EvidenceLedgerEntry {
-            profile_id: profile.as_str().to_string(),
-            workspace_id: workspace.clone(),
-            repo_id: repo_id.clone(),
-            subject_key: None,
-            source_kind: "checkpoint".to_string(),
-            source_id: Some(checkpoint.id.clone()),
-            source_path: Some(format!("checkpoint:{}", checkpoint.id)),
-            source_hash: checkpoint_hash.clone(),
-            safe_summary: ledger_safe_summary(&checkpoint.summary),
-            policy_state: "accepted".to_string(),
-            metadata: json!({
-                "checkpoint_id": checkpoint.id.clone(),
-                "session_id": checkpoint.session_id.clone(),
-                "changed_files": checkpoint.changed_files.len(),
-            }),
-        })?;
-
-        // Also store a task_checkpoint memory record so recall can surface it as
-        // a fact when checkpoints aren't separately requested.
-        let content_hash = checkpoint_hash;
-        let _ = self.store.upsert_record(&NewRecord {
-            profile_id: profile.as_str().to_string(),
-            workspace_id: workspace.clone(),
-            repo_id: repo_id.clone(),
-            subject_id: None,
-            episode_id: None,
-            scope: if repo_id.is_some() {
-                Scope::Repo
-            } else {
-                Scope::Session
+                let record_id = match outcome {
+                    crate::store::UpsertOutcome::Created(id)
+                    | crate::store::UpsertOutcome::Skipped(id) => id,
+                };
+                Ok(Ok(CheckpointResponse {
+                    id: checkpoint.id,
+                    record_id: operation.map(|_| record_id),
+                    created_at: checkpoint.created_at,
+                }))
             },
-            record_type: RecordType::TaskCheckpoint,
-            content: summary,
-            related_files: checkpoint.changed_files.clone(),
-            tags: vec!["task_checkpoint".to_string()],
-            sensitivity: default_sensitivity(profile),
-            portability: Portability::ProfileOnly,
-            confidence: 0.7,
-            source_ids: vec![],
-            content_hash,
-            supersedes: vec![],
-            metadata: json!({ "origin": "checkpoint", "checkpoint_id": checkpoint.id }),
-        })?;
-
-        Ok(CheckpointResponse {
-            id: checkpoint.id,
-            created_at: checkpoint.created_at,
-        })
+        )?;
+        response
     }
 
     // ------------------------------------------------------------------
@@ -2384,10 +2585,15 @@ impl Service {
         req: DreamRequest,
         patch_run_id: Option<&str>,
     ) -> Result<DreamResponse> {
+        let mode = req.mode.unwrap_or_else(|| "preview".to_string());
+        if mode == "apply" && self.config.review_approval_public_key.is_some() {
+            return Err(Error::policy(
+                "this store requires the reviewed consolidation apply endpoint",
+            ));
+        }
         let profile = self.resolve_profile(&req.profile)?;
         let workspace = self.resolve_workspace(&req.workspace);
         let repo_id = self.register_repo(&req.repo)?;
-        let mode = req.mode.unwrap_or_else(|| "preview".to_string());
         let started_at = ids::now_rfc3339();
         if mode != "preview" && mode != "apply" {
             let _ = self.store.insert_dream_run(&dream_error_audit(
@@ -2913,10 +3119,165 @@ impl Service {
         }
     }
 
+    pub(crate) fn preview_consolidation_review(
+        &self,
+        req: ConsolidationReviewPreviewRequest,
+        principal: &str,
+    ) -> Result<ConsolidationReviewProposal> {
+        let profile = self.resolve_profile(&req.profile)?;
+        let workspace = self.resolve_workspace(&req.workspace);
+        let repo = review_repo_id(&req.repo_id)?;
+        let now = req.now.unwrap_or_else(ids::now_rfc3339);
+        if OffsetDateTime::parse(&now, &Rfc3339).is_err()
+            || req
+                .since
+                .as_deref()
+                .is_some_and(|since| OffsetDateTime::parse(since, &Rfc3339).is_err())
+        {
+            return Err(Error::invalid_request(
+                "consolidation now and since must be RFC3339 timestamps",
+            ));
+        }
+        let generation = self.store.consolidation_review_generation()?;
+        let (run, limited) = dream::run_review_preview(
+            &self.store,
+            &dream::DreamParams {
+                profile,
+                workspace: &workspace,
+                repo_id: repo.as_deref(),
+                mode: "preview",
+                now: &now,
+                source_window_end: Some(&now),
+                recency_cutoff: req.since.as_deref(),
+                include_archived_sources: false,
+                max_records: 500,
+                max_candidates: Some(50),
+                patch_run_id: None,
+                deadline: None,
+            },
+        )?;
+        if limited {
+            return Err(Error::invalid_request(
+                "consolidation preview exceeded its candidate bound; narrow the time window",
+            ));
+        }
+        let policy = reviewed_deterministic_policy(&profile);
+        let mut candidates = Vec::new();
+        let mut decisions = Vec::new();
+        let mut candidate_evidence = BTreeMap::new();
+        for candidate in run.candidates.iter().filter(|candidate| {
+            candidate.apply_eligible
+                && candidate.provenance.is_none()
+                && !candidate.evidence_ids.is_empty()
+        }) {
+            let (proposal, decision) =
+                governed_deterministic_candidate(&policy, &profile, candidate);
+            if decision.operation == ConsolidationOperation::AdoptStatement {
+                let evidence_ids = candidate
+                    .evidence_refs
+                    .iter()
+                    .filter(|source| {
+                        // Imported ChatGPT candidates can refer to a synthetic
+                        // record whose durable turn is in proposal.source_ids.
+                        !(source.kind == "imported_chat_turn"
+                            && source
+                                .root_ids
+                                .iter()
+                                .any(|root| source.id == dream::synthetic_turn_id(root)))
+                    })
+                    .map(|source| source.id.clone())
+                    .chain(proposal.source_ids.iter().cloned())
+                    .collect::<BTreeSet<_>>();
+                candidate_evidence.insert(proposal.candidate_id.clone(), evidence_ids);
+                candidates.push(proposal);
+                decisions.push(decision);
+            }
+        }
+        if candidates.is_empty() {
+            return Err(Error::not_found(
+                "no applicable deterministic reviewed consolidation candidates",
+            ));
+        }
+        let batch = ConsolidationBatch {
+            contract_version: CONSOLIDATION_CONTRACT_VERSION.to_string(),
+            batch_id: ids::new_id("review"),
+            policy_digest: policy.digest(),
+            profile: profile.as_str().to_string(),
+            workspace,
+            repo_id: repo,
+            scope: profile.as_str().to_string(),
+            source_cursor: ConsolidationSourceCursor {
+                explicit_since: req.since.is_some(),
+                since: req.since,
+                until: Some(now),
+            },
+            snapshot_digest: "pending".to_string(),
+            candidates,
+        };
+        self.store.persist_consolidation_review(
+            batch,
+            decisions,
+            policy,
+            principal,
+            generation,
+            candidate_evidence,
+        )
+    }
+
+    pub(crate) fn get_consolidation_review(
+        &self,
+        req: ConsolidationReviewGetRequest,
+        principal: &str,
+    ) -> Result<ConsolidationReviewProposal> {
+        let profile = self.resolve_profile(&req.profile)?;
+        let workspace = self.resolve_workspace(&req.workspace);
+        let repo = review_repo_id(&req.repo_id)?;
+        let proposal = self.store.read_consolidation_review(&req.batch_id)?;
+        proposal.check_scope(principal, (profile.as_str(), &workspace, repo.as_deref()))?;
+        Ok(proposal)
+    }
+
+    pub(crate) fn apply_consolidation_review(
+        &self,
+        req: ConsolidationReviewApplyRequest,
+        principal: &str,
+    ) -> Result<ConsolidationApplyResponse> {
+        let profile = self.resolve_profile(&req.profile)?;
+        let workspace = self.resolve_workspace(&req.workspace);
+        let repo = review_repo_id(&req.repo_id)?;
+        let public_key = self
+            .config
+            .review_approval_public_key
+            .as_deref()
+            .ok_or_else(|| Error::policy("reviewed consolidation approval is not configured"))?;
+        let auth = ConsolidationReviewAuthorization {
+            principal,
+            scope: (profile.as_str(), &workspace, repo.as_deref()),
+            digest: &req.digest,
+            approval: &req.approval,
+            public_key,
+        };
+        let policy = reviewed_deterministic_policy(&profile);
+        let record_ids = self
+            .store
+            .apply_reviewed_consolidation(&req.batch_id, &policy, &auth)?;
+        Ok(ConsolidationApplyResponse {
+            batch_id: req.batch_id,
+            status: "applied".to_string(),
+            record_ids,
+            authority: "recall_not_authority".to_string(),
+        })
+    }
+
     pub fn apply_stored_consolidation(
         &self,
         req: ConsolidationApplyRequest,
     ) -> Result<ConsolidationApplyResponse> {
+        if self.config.review_approval_public_key.is_some() {
+            return Err(Error::policy(
+                "unreviewed consolidation controls are disabled on this store",
+            ));
+        }
         if !self.config.dream_scheduler.automatic_apply {
             return Err(Error::policy(
                 "consolidation apply requires the operator automatic policy",
@@ -2947,6 +3308,11 @@ impl Service {
         &self,
         req: ConsolidationUndoRequest,
     ) -> Result<ConsolidationUndoResponse> {
+        if self.config.review_approval_public_key.is_some() {
+            return Err(Error::policy(
+                "unreviewed consolidation controls are disabled on this store",
+            ));
+        }
         if !self.config.dream_scheduler.automatic_apply {
             return Err(Error::policy(
                 "consolidation undo requires the operator automatic policy",
@@ -3014,66 +3380,8 @@ impl Service {
             .iter()
             .filter(|candidate| candidate.apply_eligible && !candidate.evidence_ids.is_empty())
             .map(|candidate| {
-                let identity = (
-                    &candidate.action,
-                    &candidate.proposed_type,
-                    &candidate.subject_key,
-                    &candidate.content,
-                    &candidate.supersedes,
-                );
-                let candidate_id = ids::sha256_hex(
-                    &serde_json::to_vec(&identity)
-                        .expect("deterministic candidate identity is serializable"),
-                );
-                let proposal = ConsolidationCandidate {
-                    candidate_id,
-                    output_digest: ids::sha256_hex(candidate.content.as_bytes()),
-                    claim: candidate.content.clone(),
-                    claim_class: candidate.proposed_type.clone(),
-                    subject: candidate.subject_key.clone(),
-                    inferred: false,
-                    source_ids: candidate.evidence_ids.clone(),
-                    supporting_spans: vec![candidate.content.clone()],
-                    supersedes: candidate.supersedes.clone(),
-                    temporal_state: Some(candidate.state.clone()),
-                    valid_until: candidate.valid_until.clone(),
-                    historical_reason: candidate.historical_reason.clone(),
-                };
-                let evidence = candidate
-                    .evidence_refs
-                    .iter()
-                    .flat_map(|source| {
-                        let roots = if source.root_ids.is_empty() {
-                            vec![source.id.clone()]
-                        } else {
-                            source.root_ids.clone()
-                        };
-                        let subject = proposal.subject.clone();
-                        roots.into_iter().map(move |id| {
-                            crate::consolidation::policy::EvidenceDescriptor {
-                                root_id: id.clone(),
-                                id,
-                                source_class: "deterministic_dream".to_string(),
-                                actor: source.actor.clone().unwrap_or_default(),
-                                subject: subject.clone(),
-                                content: source
-                                    .content
-                                    .clone()
-                                    .unwrap_or_else(|| candidate.content.clone()),
-                                supporting_span: Some(candidate.content.clone()),
-                            }
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                let decision = crate::consolidation::policy::evaluate_candidate(
-                    &policy,
-                    profile.as_str(),
-                    &proposal,
-                    &evidence,
-                    &[],
-                    &[],
-                    None,
-                );
+                let (proposal, decision) =
+                    governed_deterministic_candidate(&policy, profile, candidate);
                 if matches!(decision.operation, ConsolidationOperation::AdoptStatement) {
                     Ok(Some((proposal, candidate_repo_scope(candidate)?)))
                 } else {
@@ -3238,6 +3546,11 @@ impl Service {
     }
 
     pub fn patch_apply(&self, req: MemoryPatchApplyRequest) -> Result<MemoryPatchApplyResponse> {
+        if self.config.review_approval_public_key.is_some() {
+            return Err(Error::policy(
+                "this store requires the reviewed consolidation apply endpoint",
+            ));
+        }
         let MemoryPatchApplyRequest {
             profile,
             workspace,
@@ -4995,6 +5308,21 @@ fn sanitize_workspace(raw: &str) -> String {
     } else {
         trimmed
     }
+}
+
+fn review_repo_id(repo_id: &Option<String>) -> Result<Option<String>> {
+    repo_id
+        .as_ref()
+        .map(|id| {
+            let id = screen_persisted_string("repo_id", id)?;
+            if id.is_empty() {
+                return Err(Error::invalid_request(
+                    "repo_id must be non-empty when present",
+                ));
+            }
+            Ok(id)
+        })
+        .transpose()
 }
 
 fn screen_repo_identity(repo: &RepoIdentity) -> Result<RepoIdentity> {

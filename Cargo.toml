@@ -47,6 +47,8 @@ anyhow = "1"
 # IDs and hashing
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
+ring = "0.17"
+subtle = "2"
 
 # Secret / pattern detection
 regex = "1"

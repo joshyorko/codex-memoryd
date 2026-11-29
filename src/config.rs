@@ -3,6 +3,7 @@
 //! variables → explicit CLI flags. Later sources win.
 
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::net::SocketAddr;
@@ -43,6 +44,9 @@ pub struct FileConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ServerSection {
     pub bind: Option<String>,
+    #[serde(default)]
+    pub native_write_principals: BTreeMap<String, String>,
+    pub review_approval_public_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -239,6 +243,8 @@ pub struct LogSection {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: String,
+    pub native_write_principals: BTreeMap<String, String>,
+    pub review_approval_public_key: Option<String>,
     pub adjacent_runtime: AdjacentRuntimeConfig,
     pub storage_kind: String,
     pub storage_path: PathBuf,
@@ -294,6 +300,8 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             bind: DEFAULT_BIND.to_string(),
+            native_write_principals: BTreeMap::new(),
+            review_approval_public_key: None,
             adjacent_runtime: AdjacentRuntimeConfig::default(),
             storage_kind: "sqlite".to_string(),
             storage_path: default_storage_path(),
@@ -480,6 +488,8 @@ impl Config {
         if let Some(bind) = file.server.bind {
             self.bind = bind;
         }
+        self.native_write_principals = file.server.native_write_principals;
+        self.review_approval_public_key = file.server.review_approval_public_key;
         if let Some(enabled) = file.runtime.adjacent.enabled {
             self.adjacent_runtime.enabled = enabled;
         }
