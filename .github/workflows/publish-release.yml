@@ -572,7 +572,7 @@ jobs:
     if: inputs.operation == 'recover-v012-publish' && github.ref == 'refs/heads/master'
     needs: recover-source
     environment: memoryd-oci-recovery
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       actions: read
@@ -603,7 +603,13 @@ jobs:
         with:
           version: v0.39.1
       - name: Install the registry client on the disposable runner
-        run: sudo apt-get update && sudo apt-get install -y skopeo
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+          skopeo --version
+          skopeo copy --help | grep -F -- --preserve-digests
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
