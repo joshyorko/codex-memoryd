@@ -104,7 +104,7 @@ jobs:
       - name: Build the locked candidate
         shell: bash
         run: |
-          source scripts/release-native-build-env.sh
+          source scripts/release-native-build-env.sh "$TARGET"
           cargo build --locked --release --target "$TARGET" --bin codex-memoryd
       - name: Exercise Linux identity regressions and candidate lifecycle
         if: runner.os == 'Linux'
