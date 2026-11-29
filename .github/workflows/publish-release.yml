@@ -513,7 +513,9 @@ jobs:
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           version: v0.39.1
-          driver-opts: image=moby/buildkit:v0.35.1
+          driver-opts: |
+            image=moby/buildkit:v0.35.1
+            network=${{ inputs.operation == 'recover-v012-proof' && 'host' || 'bridge' }}
       - name: Install the registry client on the disposable runner
         run: sudo apt-get update && sudo apt-get install -y skopeo
       - name: Prove digest without registry writes
@@ -521,6 +523,7 @@ jobs:
         shell: bash
         env:
           ARCH: ${{ matrix.arch }}
+          RECOVERY_OPERATION: ${{ inputs.operation }}
         run: |
           bash scripts/recover-v012-oci.sh prove original-source \
             "$RUNNER_TEMP/verified/provenance.json" "$ARCH" "$RUNNER_TEMP/proof"

@@ -359,6 +359,25 @@ class OciIndexSubjectTests(unittest.TestCase):
         self.assertEqual(self.output.read_text(), "")
 
 
+class DebianSnapshotTests(unittest.TestCase):
+    def test_only_debian_inputs_are_redirected_to_the_pinned_snapshot(self):
+        import runpy
+
+        snapshot = runpy.run_path(str(ROOT / "scripts/debian-release-snapshot.py"))["snapshot_url"]
+        for archive in ("debian", "debian-security"):
+            path = f"/{archive}/dists/bookworm/InRelease"
+            self.assertEqual(snapshot("http://deb.debian.org" + path),
+                             f"https://snapshot.debian.org/archive/{archive}/20261129T125800Z/dists/bookworm/InRelease")
+        for target in (
+            "http://127.0.0.1/debian/dists/bookworm/InRelease",
+            "http://deb.debian.org:80/debian/dists/bookworm/InRelease",
+            "http://deb.debian.org/debian/dists/%2e%2e/secret",
+            "http://deb.debian.org/debian/dists/bookworm/InRelease?token=synthetic",
+        ):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                snapshot(target)
+
+
 class OciRecoveryTests(unittest.TestCase):
     amd = "sha256:de15c17e9e185c139e35cdf3c60a27e492a250574624cb845033750d7dd5a39d"
     arm = "sha256:cbb6f96479812d8d473219909a6368efaffd383e9d200fc78e88479dd10f86b2"
@@ -398,6 +417,12 @@ case "$2" in
   version) echo fixture-buildx ;;
   inspect) echo 'BuildKit version: fixture-kit' ;;
   build)
+    if [ "${RECOVERY_OPERATION:-}" = recover-v012-proof ]; then
+      case " $* " in
+        *' --network host --allow network.host --build-arg HTTP_PROXY=http://127.0.0.1:18080 '*) ;;
+        *) exit 96 ;;
+      esac
+    fi
     while [ "$#" -gt 0 ]; do
       if [ "$1" = --metadata-file ]; then
         printf '{"containerimage.digest":"%s"}\n' "$BUILT_DIGEST" > "$2"
@@ -409,6 +434,8 @@ esac
 """)
         self.command("python3", r"""
 case "$1" in
+  */debian-release-snapshot.py)
+    printf '18080' > "$3" ;;
   */inspect_oci_layers.py)
     echo "archive ${*: -1}" >> "$EVENTS"
     if [ "${BAD_ARCHIVE:-}" = "${*: -1}" ]; then exit 1; fi ;;

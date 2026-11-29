@@ -171,6 +171,12 @@ permissions. A missing platform is rebuilt once with the recorded tool
 versions. A different digest stops the run. Retained attempt-2 evidence must
 still be available.
 
+The proof uses Debian Snapshot at `20261129T125800Z`. The original APT
+planner log, `/var/log/apt/eipp.log.xz`, records package IDs from those indexes.
+A loopback proxy supplies the historical indexes without modifying the
+tagged Dockerfile or disabling APT signature and expiry checks. The
+publication operation does not use this proxy.
+
 The `recover-v012-publish` operation repeats the proof and then waits at
 `memoryd-oci-recovery`. Before dispatch, configure that environment for
 `master` with Josh as its sole required reviewer. Prevent self-review and
