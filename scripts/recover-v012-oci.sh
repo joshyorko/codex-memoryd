@@ -20,6 +20,8 @@ require_dispatch() {
 }
 
 require_protection() {
+    test "${GITHUB_ACTOR:-}" = joshyorko
+    test "${GITHUB_TRIGGERING_ACTOR:-}" = joshyorko
     local environment="repos/$repo/environments/memoryd-oci-recovery"
     gh api "$environment" |
         jq -e '
@@ -27,7 +29,7 @@ require_protection() {
             .deployment_branch_policy.custom_branch_policies == true and
             .deployment_branch_policy.protected_branches == false and
             (.protection_rules | any(
-                .type == "required_reviewers" and .prevent_self_review == true and
+                .type == "required_reviewers" and .prevent_self_review == false and
                 (.reviewers | length == 1) and
                 .reviewers[0].type == "User" and .reviewers[0].reviewer.login == "joshyorko"
             ))
