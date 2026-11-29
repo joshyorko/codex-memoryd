@@ -18,6 +18,10 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
+#[path = "support/primary_checkpoint.rs"]
+mod primary_checkpoint;
+
+const PLAN: &str = "I will patch the daemon tomorrow.";
 const TOKEN: &str = "synthetic-reviewed-writer-token";
 const PRINCIPAL: &str = "reviewer-one";
 const SEED: [u8; 32] = [19; 32];
@@ -112,37 +116,49 @@ impl Drop for TestServer {
 
 fn seed(path: &std::path::Path) {
     let service = Service::new(Store::open(path).expect("seed store"), config());
-    let seed = |repo: Option<&str>| {
-        let response = service
-            .conclusions(
-                serde_json::from_value(json!({
-                    "target": "user",
-                    "type": "decision",
-                    "repo": repo.map(|id| json!({"repo_id": id})),
-                    "conclusions": ["I will patch the daemon tomorrow."],
-                }))
-                .unwrap(),
-            )
-            .expect("native conclusion and record");
-        let db = Connection::open(path).unwrap();
-        for (table, id) in [
-            ("conclusions", &response.created[0]),
-            ("memory_records", &response.record_ids[0]),
-        ] {
-            db.execute(
-                &format!("UPDATE {table} SET created_at = '2026-05-01T00:00:00Z' WHERE id = ?1"),
-                [id],
-            )
-            .unwrap();
-        }
-        db.execute(
-            "UPDATE memory_records SET updated_at = created_at WHERE id = ?1",
-            [&response.record_ids[0]],
-        )
-        .unwrap();
-    };
-    seed(None);
-    seed(Some("unrelated-repo"));
+    capture_at(
+        &service,
+        path,
+        "reviewed-fixture",
+        None,
+        PLAN,
+        "2026-05-01T00:00:00Z",
+    );
+    capture_at(
+        &service,
+        path,
+        "reviewed-fixture",
+        Some("unrelated-repo"),
+        PLAN,
+        "2026-05-01T00:00:00Z",
+    );
+}
+
+fn capture_at(
+    service: &Service,
+    db_path: &std::path::Path,
+    workspace: &str,
+    repo_id: Option<&str>,
+    content: &str,
+    time: &str,
+) -> String {
+    let repo = repo_id.map(|id| codex_memoryd::domain::RepoIdentity {
+        repo_id: id.to_owned(),
+        ..Default::default()
+    });
+    let record = primary_checkpoint::capture(service, "personal", workspace, repo, content);
+    let db = Connection::open(db_path).unwrap();
+    db.execute(
+        "UPDATE checkpoints SET created_at = ?1 WHERE id = ?2",
+        [time, record.metadata["checkpoint_id"].as_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE memory_records SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
+        [time, &record.id],
+    )
+    .unwrap();
+    record.id
 }
 
 fn client() -> Client {
@@ -438,7 +454,7 @@ fn changed_source_and_target_revisions_reject_reviewed_apply_without_writes() {
     Connection::open(&server.db_path)
         .expect("open synthetic db")
         .execute(
-            "UPDATE conclusions SET content = ?1 WHERE repo_id IS NULL",
+            "UPDATE checkpoints SET summary = ?1 WHERE repo_id IS NULL",
             ["Decision: cargo test is no longer the supported validation command."],
         )
         .expect("mutate source revision");
@@ -457,21 +473,19 @@ fn changed_source_and_target_revisions_reject_reviewed_apply_without_writes() {
     // turn the approved create into reuse if apply replanned.
     let db = Connection::open(&server.db_path).unwrap();
     db.execute(
-        "UPDATE conclusions SET content = 'I will patch the daemon tomorrow.' WHERE repo_id IS NULL",
-        [],
-    ).unwrap();
+        "UPDATE checkpoints SET summary = ?1 WHERE repo_id IS NULL",
+        [PLAN],
+    )
+    .unwrap();
     let service = Service::new(Store::open(&server.db_path).unwrap(), config());
     let candidate = &data["batch"]["candidates"][0];
-    service
-        .conclusions(
-            serde_json::from_value(json!({
-                "target": "user",
-                "type": candidate["claim_class"],
-                "conclusions": [candidate["claim"]],
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+    primary_checkpoint::capture(
+        &service,
+        "personal",
+        "reviewed-fixture",
+        None,
+        candidate["claim"].as_str().unwrap(),
+    );
     let result = post(
         &http,
         &server.base,
@@ -503,34 +517,18 @@ fn reviewed_correction_freezes_both_targets_for_one_replacement() {
     let http = client();
     let service = Service::new(Store::open(&server.db_path).unwrap(), config());
     let workspace = "correction-fixture";
-    let conclusion = |content: &str, time: &str| {
-        let response = service
-            .conclusions(
-                serde_json::from_value(json!({
-                    "workspace": workspace, "type": "decision", "conclusions": [content],
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-        let id = &response.record_ids[0];
-        Connection::open(&server.db_path)
-            .unwrap()
-            .execute(
-                "UPDATE memory_records SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
-                [time, id],
-            )
-            .unwrap();
-        id.clone()
+    let checkpoint = |content: &str, time: &str| {
+        capture_at(&service, &server.db_path, workspace, None, content, time)
     };
-    let older = conclusion(
+    let older = checkpoint(
         "Storage backend is still TBD; evaluating options.",
         "2026-06-01T00:00:00Z",
     );
-    let another_old = conclusion(
+    let another_old = checkpoint(
         "Storage backend is still TBD; evaluating supported options.",
         "2026-06-01T01:00:00Z",
     );
-    let newer = conclusion(
+    let newer = checkpoint(
         "Decision: storage uses rusqlite with bundled SQLite. The backend is no longer TBD.",
         "2026-06-02T00:00:00Z",
     );

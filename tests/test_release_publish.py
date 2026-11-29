@@ -123,6 +123,16 @@ class WorkflowSafetyTests(unittest.TestCase):
         self.assertIn("inputs.operation == 'recover-v012-publish'", publish)
         self.assertNotIn("contents: write", publish)
 
+    def test_failed_proof_only_uploads_the_bounded_diagnostic(self):
+        text = (ROOT / ".github/workflows/publish-release.yml").read_text()
+        proof = text.split("\n  recover-proof:", 1)[1].split("\n  recover-publish:", 1)[0]
+        diagnostic = proof.split("- name: Retain only the bounded comparison", 1)[1]
+        self.assertIn("failure() && inputs.operation == 'recover-v012-proof'", diagnostic)
+        self.assertIn("steps.compare-layers.outputs.ready == 'true'", diagnostic)
+        self.assertIn("path: ${{ runner.temp }}/oci-diagnostic.json", diagnostic)
+        self.assertNotIn("image.tar", diagnostic)
+        self.assertNotIn("continue-on-error", proof)
+
     @unittest.skipUnless(shutil.which("jq"), "jq is required by the publisher workflow")
     def test_draft_lookup_rejects_wrong_or_ambiguous_releases(self):
         text = (ROOT / ".github/workflows/publish-release.yml").read_text()
@@ -430,6 +440,14 @@ esac
     def recover(self, *args, **env):
         return subprocess.run(["bash", str(ROOT / "scripts/recover-v012-oci.sh"), *map(str, args)],
                               env={**self.env, **env}, capture_output=True, text=True)
+
+    def test_diagnostic_wrapper_stdout_is_only_json(self):
+        self.command("sha256sum", "cat >/dev/null; echo 'fixture: OK'")
+        self.command("python3", """printf '%s\n' '{"first_diverging_layer":1}'""")
+        result = self.recover("diagnose", self.provenance, "amd64", self.root, self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"first_diverging_layer": 1})
+        self.assertIn("fixture: OK", result.stderr)
 
     def test_proof_accepts_only_matching_archive_and_never_writes_registry(self):
         args = ("prove", self.root, self.provenance, "amd64")

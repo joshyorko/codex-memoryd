@@ -184,3 +184,13 @@ serializes its writes. GHCR has no atomic create-if-absent operation for tags.
 Keep other writers to this version tag stopped throughout the run. The job
 verifies the signed index and its original-source predicate, then runs the
 disposable health check. This operation only writes the v0.1.2 OCI publication.
+
+If the proof build finishes with a different digest, its job still fails.
+The proof-only operation compares the rebuilt archive with the original
+attempt-2 receipt for that platform and uploads only
+`recovery-diagnostic-<arch>-<attempt>`. The report lists ordered layer digests,
+uncompressed diff IDs, config digests, and file-change counts for the first
+divergent layer. Layer indices start at zero. A null index means the layer
+digests and diff IDs matched. Use the config and manifest digests to
+investigate that case. The report excludes image archives, file paths, and
+config values.
