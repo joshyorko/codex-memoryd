@@ -179,10 +179,10 @@ publication operation does not use this proxy.
 
 The `recover-v012-publish` operation repeats the proof and then waits at
 `memoryd-oci-recovery`. Before dispatch, configure that environment for
-`master` with Josh as its sole required reviewer. Prevent self-review and
-administrator bypass. A separately authorized dispatcher starts the run and
-Josh approves the one publish job after checking both proof receipts. The
-workflow refuses an absent or weaker protection configuration.
+`master` with Josh as its sole required reviewer. Allow self-review for this recovery
+and disable administrator bypass. Josh dispatches and explicitly approves
+the publish job after checking both proof receipts. The workflow verifies
+both owner identities and the environment settings.
 
 The approved job copies only proven OCI archives without rebuilding them.
 It refuses an existing version index, and the publisher's concurrency group
