@@ -155,3 +155,32 @@ The same scan identified [RUSTSEC-2026-0382](https://rustsec.org/advisories/RUST
 The candidate also raises the direct Tokio minimum and lockfile from 1.53.1 to 1.53.3 for [RUSTSEC-2026-0386](https://rustsec.org/advisories/RUSTSEC-2026-0386.html). The project's Rust 1.88 toolchain exceeds Tokio's 1.71 minimum. A static search of the source and the normal dependency graphs for all four release targets found no `AsyncFd` use outside Tokio itself. Tokio 1.53.3 retains the legacy safe constructors as deprecated wrappers, however, so updating the version does not make a caller that misuses them sound. The absence of a caller is part of this candidate's assessment; recheck it if dependencies or features change. The same RustSec database no longer reports the Tokio warning. Seven vulnerable-crate advisories remain, so the audit still exits nonzero. It does not establish the status of GitHub's inaccessible Dependabot alerts, and the scan did not assess container OS packages, CI actions, or complete reachability of every advisory. Revalidate the final source and platform artifacts before publication.
 
 Issues [#270](https://github.com/joshyorko/codex-memoryd/issues/270) and [#271](https://github.com/joshyorko/codex-memoryd/issues/271) remain open and separate from PR #275.
+
+## v0.1.2 OCI recovery
+
+The v0.1.2 native release is immutable. The published bytes and release and
+build attestations match publisher run 46264621523, attempt 2. That attempt
+retained the verified bundle and OCI digest evidence, but no platform image
+archives. The OCI recovery input accepts only that release and source.
+
+Use `publish-release.yml` on `master` with `tag=v0.1.2` and
+`commit=2a0d21a48224e2a36e9941564379c949da7935a0`. The
+`recover-v012-proof` operation verifies the six published assets and checks
+both original platform digests. Its jobs have read-only repository and package
+permissions. A missing platform is rebuilt once with the recorded tool
+versions. A different digest stops the run. Retained attempt-2 evidence must
+still be available.
+
+The `recover-v012-publish` operation repeats the proof and then waits at
+`memoryd-oci-recovery`. Before dispatch, configure that environment for
+`master` with Josh as its sole required reviewer. Prevent self-review and
+administrator bypass. A separately authorized dispatcher starts the run and
+Josh approves the one publish job after checking both proof receipts. The
+workflow refuses an absent or weaker protection configuration.
+
+The approved job copies only proven OCI archives without rebuilding them.
+It refuses an existing version index, and the publisher's concurrency group
+serializes its writes. GHCR has no atomic create-if-absent operation for tags.
+Keep other writers to this version tag stopped throughout the run. The job
+verifies the signed index and its original-source predicate, then runs the
+disposable health check. This operation only writes the v0.1.2 OCI publication.

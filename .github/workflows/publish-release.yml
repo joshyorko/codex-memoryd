@@ -4,8 +4,14 @@ name: Publish an explicitly approved release
 on:
   workflow_dispatch:
     inputs:
+      operation:
+        description: Publish a new release, prove v0.1.2 OCI recovery, or publish recovered OCI
+        type: choice
+        required: true
+        default: release
+        options: [release, recover-v012-proof, recover-v012-publish]
       tag:
-        description: Exact approved stable tag (select the same tag as the workflow ref)
+        description: Approved stable tag (select the tag ref for release or master for recovery)
         required: true
         type: string
       commit:
@@ -28,6 +34,7 @@ env:
 jobs:
   source:
     name: Verify exact approved tag and publication prerequisites
+    if: inputs.operation == 'release'
     runs-on: ubuntu-22.04
     permissions:
       contents: read
@@ -434,6 +441,175 @@ jobs:
           curl --fail --silent "http://127.0.0.1:$fixture_port/healthz" | jq -e '.ok == true'
           test -s "$fixture_dir/memory.db"
           echo "OCI index: $IMAGE@$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+
+  recover-source:
+    name: Verify the immutable v0.1.2 release and original bundle
+    if: inputs.operation == 'recover-v012-proof' || inputs.operation == 'recover-v012-publish'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      attestations: read
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2a0d21a48224e2a36e9941564379c949da7935a0
+          path: original-source
+          persist-credentials: false
+      - name: Verify the original native release without mutation
+        shell: bash
+        run: bash scripts/recover-v012-oci.sh verify original-source "$RUNNER_TEMP/verified"
+      - name: Require owner-only protection before allowing a publish job
+        if: inputs.operation == 'recover-v012-publish'
+        shell: bash
+        run: bash scripts/recover-v012-oci.sh protect
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: recovery-provenance-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verified/published/provenance.json
+          if-no-files-found: error
+
+  recover-proof:
+    name: Prove the original linux/${{ matrix.arch }} image digest
+    needs: recover-source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2a0d21a48224e2a36e9941564379c949da7935a0
+          path: original-source
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: recovery-provenance-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verified
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          version: v0.39.1
+          driver-opts: image=moby/buildkit:v0.35.1
+      - name: Install the registry client on the disposable runner
+        run: sudo apt-get update && sudo apt-get install -y skopeo
+      - name: Prove digest without registry writes
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          bash scripts/recover-v012-oci.sh prove original-source \
+            "$RUNNER_TEMP/verified/provenance.json" "$ARCH" "$RUNNER_TEMP/proof"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: recovery-oci-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof
+          if-no-files-found: error
+
+  recover-publish:
+    name: Publish only the proven v0.1.2 OCI index after owner approval
+    if: inputs.operation == 'recover-v012-publish' && github.ref == 'refs/heads/master'
+    needs: [recover-source, recover-proof]
+    environment: memoryd-oci-recovery
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RECOVERY_OPERATION: ${{ inputs.operation }}
+      PREDICATE_TYPE: https://github.com/joshyorko/codex-memoryd/oci-recovery/v1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Recheck the protected environment
+        run: bash scripts/recover-v012-oci.sh protect
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2a0d21a48224e2a36e9941564379c949da7935a0
+          path: original-source
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: recovery-provenance-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verified
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: recovery-oci-amd64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof/amd64
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: recovery-oci-arm64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof/arm64
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          version: v0.39.1
+      - name: Install the registry client on the disposable runner
+        run: sudo apt-get update && sudo apt-get install -y skopeo
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish only already verified bytes
+        id: recovered
+        shell: bash
+        run: |
+          bash scripts/recover-v012-oci.sh publish original-source \
+            "$RUNNER_TEMP/verified/provenance.json" "$RUNNER_TEMP/proof" "$RUNNER_TEMP/recovered"
+      - uses: actions/attest@c32b4b8b198b65d0bd9d63490e847ff7b53989d4 # v4.0.0
+        with:
+          subject-name: ghcr.io/joshyorko/codex-memoryd
+          subject-digest: ${{ steps.recovered.outputs.digest }}
+          predicate-type: ${{ env.PREDICATE_TYPE }}
+          predicate-path: ${{ runner.temp }}/recovered/predicate.json
+          push-to-registry: true
+          create-storage-record: false
+      - name: Verify the recovery signature, predicate, and public index
+        shell: bash
+        env:
+          DIGEST: ${{ steps.recovered.outputs.digest }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY" \
+            --source-digest "$GITHUB_SHA" --source-ref refs/heads/master \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/publish-release.yml" \
+            --signer-digest "$GITHUB_SHA" --deny-self-hosted-runners \
+            --predicate-type "$PREDICATE_TYPE" --format json |
+            jq -e --slurpfile expected "$RUNNER_TEMP/recovered/predicate.json" \
+              'any(.[]; .verificationResult.statement.predicate == $expected[0])' >/dev/null
+          bash scripts/recover-v012-oci.sh readback "$DIGEST" "$RUNNER_TEMP/recovered/verified-index.json"
+      - name: Smoke-test the verified OCI index using a disposable database
+        shell: bash
+        env:
+          DIGEST: ${{ steps.recovered.outputs.digest }}
+        run: |
+          bash scripts/recover-v012-oci.sh smoke "$DIGEST"
 
   publish-release:
     name: Publish and verify immutable GitHub release
