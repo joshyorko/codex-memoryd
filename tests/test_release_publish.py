@@ -441,6 +441,14 @@ esac
         return subprocess.run(["bash", str(ROOT / "scripts/recover-v012-oci.sh"), *map(str, args)],
                               env={**self.env, **env}, capture_output=True, text=True)
 
+    def test_diagnostic_wrapper_stdout_is_only_json(self):
+        self.command("sha256sum", "cat >/dev/null; echo 'fixture: OK'")
+        self.command("python3", """printf '%s\n' '{"first_diverging_layer":1}'""")
+        result = self.recover("diagnose", self.provenance, "amd64", self.root, self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"first_diverging_layer": 1})
+        self.assertIn("fixture: OK", result.stderr)
+
     def test_proof_accepts_only_matching_archive_and_never_writes_registry(self):
         args = ("prove", self.root, self.provenance, "amd64")
         result = self.recover(*args, self.root / "proof")

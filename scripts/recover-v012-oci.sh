@@ -138,7 +138,7 @@ prove_platform() {
 
 diagnose_platform() {
     local provenance=$1 arch=$2 proof=$3 original=$4 expected
-    verified_provenance "$provenance"
+    verified_provenance "$provenance" >&2
     expected="$(jq -er --arg p "linux/$arch" '.oci_platform_digests[$p]' "$provenance")"
     python3 scripts/inspect_oci_layers.py diagnose --archive "$proof/image.tar" \
         --actual-build "$proof/build.json" --expected "$original" \
