@@ -479,6 +479,7 @@ jobs:
 
   recover-proof:
     name: Prove the original linux/${{ matrix.arch }} image digest
+    if: inputs.operation == 'recover-v012-proof'
     needs: recover-source
     strategy:
       fail-fast: false
@@ -569,11 +570,12 @@ jobs:
   recover-publish:
     name: Publish only the proven v0.1.2 OCI index after owner approval
     if: inputs.operation == 'recover-v012-publish' && github.ref == 'refs/heads/master'
-    needs: [recover-source, recover-proof]
+    needs: recover-source
     environment: memoryd-oci-recovery
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     permissions:
+      actions: read
       contents: read
       packages: write
       id-token: write
@@ -594,18 +596,9 @@ jobs:
           ref: 2a0d21a48224e2a36e9941564379c949da7935a0
           path: original-source
           persist-credentials: false
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        with:
-          name: recovery-provenance-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/verified
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        with:
-          name: recovery-oci-amd64-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/proof/amd64
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        with:
-          name: recovery-oci-arm64-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/proof/arm64
+      - name: Fetch the exact successful proof archives
+        shell: bash
+        run: bash scripts/recover-v012-oci.sh fetch-proofs "$RUNNER_TEMP/proof"
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           version: v0.39.1
@@ -621,7 +614,7 @@ jobs:
         shell: bash
         run: |
           bash scripts/recover-v012-oci.sh publish original-source \
-            "$RUNNER_TEMP/verified/provenance.json" "$RUNNER_TEMP/proof" "$RUNNER_TEMP/recovered"
+            "$RUNNER_TEMP/proof/provenance.json" "$RUNNER_TEMP/proof" "$RUNNER_TEMP/recovered"
       - uses: actions/attest@c32b4b8b198b65d0bd9d63490e847ff7b53989d4 # v4.0.0
         with:
           subject-name: ghcr.io/joshyorko/codex-memoryd

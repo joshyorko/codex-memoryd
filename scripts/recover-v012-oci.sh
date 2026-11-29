@@ -163,6 +163,43 @@ diagnose_platform() {
         --platform "linux/$arch" --expected-manifest "$expected"
 }
 
+fetch_proofs() {
+    local dest=$1 proof_run=46278841372 proof_head=bb4348ce2905b293047e426ecb252a226fab5efb
+    local id name sha member output zip
+    gh api "repos/$repo/actions/runs/$proof_run" |
+        jq -e --arg head "$proof_head" '
+          .id == 46278841372 and .run_attempt == 1 and .workflow_id == 401221131 and
+          .event == "workflow_dispatch" and .path == ".github/workflows/publish-release.yml" and
+          .head_branch == "master" and .head_sha == $head and .conclusion == "success" and
+          .actor.login == "joshyorko" and .repository.full_name == "joshyorko/codex-memoryd"
+        ' >/dev/null
+    mkdir -p "$dest/amd64" "$dest/arm64"
+    while read -r id name sha member output; do
+        gh api "repos/$repo/actions/artifacts/$id" |
+            jq -e --argjson id "$id" --arg name "$name" --arg sha "sha256:$sha" --arg head "$proof_head" '
+              .id == $id and .name == $name and .digest == $sha and .expired == false and
+              .workflow_run.id == 46278841372 and .workflow_run.head_sha == $head
+            ' >/dev/null
+        zip="$dest/$id.zip"
+        gh api "repos/$repo/actions/artifacts/$id/zip" > "$zip"
+        printf '%s  %s\n' "$sha" "$zip" | sha256sum -c -
+        test "$(unzip -Z1 "$zip" | grep -Fxc "$member")" = 1
+        unzip -p "$zip" "$member" > "$dest/$output"
+        rm -- "$zip"
+    done <<'PROOFS'
+15317327242 recovery-oci-amd64-1 7a82d33fd1089a1c03dbc66af701d7b00b47792578ecf0739ce4141c28059d18 image.tar amd64/image.tar
+15317266496 recovery-oci-arm64-1 ccbe0b0fc8e5f4be29fe8c6825eff25378a6170e197fba137ddc62e58ca87754 image.tar arm64/image.tar
+15317034125 recovery-provenance-1 6ec8b2ba8ca4c1e9b14f49e367d082bbd92b455f2bcfe0f73d27ec7df2f0254d provenance.json provenance.json
+PROOFS
+    verified_provenance "$dest/provenance.json"
+    local arch expected
+    for arch in amd64 arm64; do
+        expected="$(jq -er --arg p "linux/$arch" '.oci_platform_digests[$p]' "$dest/provenance.json")"
+        python3 scripts/inspect_oci_layers.py summarize \
+            --archive "$dest/$arch/image.tar" --manifest "$expected" >/dev/null
+    done
+}
+
 publish_index() {
     local source=$1 provenance=$2 proof=$3 work=$4
     local arch expected amd arm index_digest
@@ -232,6 +269,7 @@ require_dispatch
 case "$1" in
     verify) verify_release "$2" "$3" ;;
     protect) require_protection ;;
+    fetch-proofs) require_protection; fetch_proofs "$2" ;;
     prove) prove_platform "$2" "$3" "$4" "$5" ;;
     diagnose) diagnose_platform "$2" "$3" "$4" "$5" ;;
     publish)
