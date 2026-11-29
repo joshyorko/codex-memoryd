@@ -110,6 +110,19 @@ class WorkflowSafetyTests(unittest.TestCase):
         self.assertNotIn("RELEASE_IMMUTABILITY_AUDIT_TOKEN", text)
         self.assertNotIn('gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG"', text)
 
+    def test_recovery_write_job_requires_both_proofs_and_owner_environment(self):
+        text = (ROOT / ".github/workflows/publish-release.yml").read_text()
+        jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", text))
+        self.assertIn("if: inputs.operation == 'release'", jobs["source"])
+        for name in ("recover-source", "recover-proof"):
+            self.assertNotIn(": write", jobs[name])
+            self.assertNotIn("docker/login-action", jobs[name])
+        publish = jobs["recover-publish"]
+        self.assertIn("needs: [recover-source, recover-proof]", publish)
+        self.assertIn("environment: memoryd-oci-recovery", publish)
+        self.assertIn("inputs.operation == 'recover-v012-publish'", publish)
+        self.assertNotIn("contents: write", publish)
+
     @unittest.skipUnless(shutil.which("jq"), "jq is required by the publisher workflow")
     def test_draft_lookup_rejects_wrong_or_ambiguous_releases(self):
         text = (ROOT / ".github/workflows/publish-release.yml").read_text()
@@ -334,6 +347,130 @@ class OciIndexSubjectTests(unittest.TestCase):
         self.state.write_text(json.dumps({"tag": self.bad, "move_after_tag_read": False}))
         self.assertNotEqual(self.select_index().returncode, 0)
         self.assertEqual(self.output.read_text(), "")
+
+
+class OciRecoveryTests(unittest.TestCase):
+    amd = "sha256:de15c17e9e185c139e35cdf3c60a27e492a250574624cb845033750d7dd5a39d"
+    arm = "sha256:cbb6f96479812d8d473219909a6368efaffd383e9d200fc78e88479dd10f86b2"
+    source = "2a0d21a48224e2a36e9941564379c949da7935a0"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.events = self.root / "events"
+        self.events.touch()
+        self.provenance = self.root / "provenance.json"
+        self.provenance.write_text(json.dumps({
+            "oci_platform_digests": {"linux/amd64": self.amd, "linux/arm64": self.arm},
+            "oci_build_tools": {"linux/amd64": {"buildx": "fixture-buildx", "buildkit": "fixture-kit"}},
+        }))
+        self.env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}",
+                        GITHUB_REPOSITORY="joshyorko/codex-memoryd",
+                        GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/master",
+                        RELEASE_TAG="v0.1.2", APPROVED_COMMIT=self.source, EVENTS=str(self.events),
+                        BUILT_DIGEST=self.amd, REGISTRY="missing", RECOVERY_OPERATION="recover-v012-proof")
+        self.command("git", 'case "$3" in rev-parse) echo "$APPROVED_COMMIT";; show) echo 123;; esac')
+        self.command("sha256sum", "cat >/dev/null")
+        self.command("skopeo", r"""
+case "$1" in
+  inspect)
+    case "$REGISTRY" in
+      missing) echo 'reading manifest: manifest unknown"' >&2; exit 1 ;;
+      existing) echo '{}'; exit 0 ;;
+      unavailable) echo 'HTTP 502' >&2; exit 1 ;;
+    esac ;;
+  copy) echo registry-write >> "$EVENTS"; exit 97 ;;
+esac
+""")
+        self.command("docker", r"""
+case "$2" in
+  version) echo fixture-buildx ;;
+  inspect) echo 'BuildKit version: fixture-kit' ;;
+  build)
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = --metadata-file ]; then
+        printf '{"containerimage.digest":"%s"}\n' "$BUILT_DIGEST" > "$2"
+      fi
+      shift
+    done ;;
+  *) echo registry-write >> "$EVENTS"; exit 97 ;;
+esac
+""")
+        self.command("python3", r"""
+case "$1" in
+  */inspect_oci_layers.py)
+    echo "archive ${*: -1}" >> "$EVENTS"
+    if [ "${BAD_ARCHIVE:-}" = "${*: -1}" ]; then exit 1; fi ;;
+  *) exit 0 ;;
+esac
+""")
+        self.command("gh", r"""
+case "$*" in
+  'api repos/joshyorko/codex-memoryd/environments/memoryd-oci-recovery')
+    printf '%s\n' "$PROTECTION_FIXTURE" ;;
+  'api --paginate --slurp repos/joshyorko/codex-memoryd/environments/memoryd-oci-recovery/deployment-branch-policies?per_page=100')
+    printf '%s\n' "$POLICY_FIXTURE" ;;
+  *) echo unexpected-gh >> "$EVENTS"; exit 97 ;;
+esac
+""")
+        self.env["PROTECTION_FIXTURE"] = json.dumps({
+            "can_admins_bypass": False,
+            "deployment_branch_policy": {"custom_branch_policies": True, "protected_branches": False},
+            "protection_rules": [{"type": "required_reviewers", "prevent_self_review": True,
+                                  "reviewers": [{"type": "User", "reviewer": {"login": "joshyorko"}}]}],
+        })
+        self.env["POLICY_FIXTURE"] = json.dumps([{"branch_policies": [{"name": "master", "type": "branch"}]}])
+
+    def command(self, name, body):
+        path = self.root / name
+        path.write_text("#!/usr/bin/env bash\nset -eu\n" + textwrap.dedent(body) + "\n")
+        path.chmod(0o755)
+
+    def recover(self, *args, **env):
+        return subprocess.run(["bash", str(ROOT / "scripts/recover-v012-oci.sh"), *map(str, args)],
+                              env={**self.env, **env}, capture_output=True, text=True)
+
+    def test_proof_accepts_only_matching_archive_and_never_writes_registry(self):
+        args = ("prove", self.root, self.provenance, "amd64")
+        result = self.recover(*args, self.root / "proof")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.events.read_text().splitlines(), [f"archive {self.amd}"])
+        self.events.write_text("")
+        result = self.recover(*args, self.root / "wrong", BUILT_DIGEST=self.arm)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.events.read_text(), "")
+
+    def test_unapproved_environment_ref_and_proof_only_cannot_publish(self):
+        for overrides in ({}, {"RECOVERY_OPERATION": "recover-v012-publish", "PROTECTION_FIXTURE": "{}"},
+                          {"RECOVERY_OPERATION": "recover-v012-publish", "GITHUB_REF": "refs/heads/review"},
+                          {"RECOVERY_OPERATION": "recover-v012-publish", "POLICY_FIXTURE": "[]"},
+                          {"RECOVERY_OPERATION": "recover-v012-publish", "RELEASE_TAG": "v0.1.3"}):
+            with self.subTest(overrides=overrides):
+                self.assertNotEqual(self.recover("publish", self.root, self.provenance, self.root,
+                                                 self.root / "publish", **overrides).returncode, 0)
+                self.assertEqual(self.events.read_text(), "")
+
+    def test_existing_index_and_registry_outage_reject_before_any_upload(self):
+        for registry in ("existing", "unavailable"):
+            with self.subTest(registry=registry):
+                result = self.recover("publish", self.root, self.provenance, self.root,
+                                      self.root / registry, RECOVERY_OPERATION="recover-v012-publish",
+                                      REGISTRY=registry)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Refusing to replace", result.stderr)
+                self.assertEqual(self.events.read_text(), "")
+
+    def test_both_archives_must_verify_before_first_registry_write(self):
+        for arch in ("amd64", "arm64"):
+            (self.root / arch).mkdir()
+            (self.root / arch / "image.tar").touch()
+        result = self.recover("publish", self.root, self.provenance, self.root,
+                              self.root / "publish", RECOVERY_OPERATION="recover-v012-publish",
+                              BAD_ARCHIVE=self.arm)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.events.read_text().splitlines(),
+                         [f"archive {self.amd}", f"archive {self.arm}"])
 
 
 class CandidateGuardTests(unittest.TestCase):
