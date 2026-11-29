@@ -136,6 +136,15 @@ prove_platform() {
         --manifest "$expected" >/dev/null
 }
 
+diagnose_platform() {
+    local provenance=$1 arch=$2 proof=$3 original=$4 expected
+    verified_provenance "$provenance"
+    expected="$(jq -er --arg p "linux/$arch" '.oci_platform_digests[$p]' "$provenance")"
+    python3 scripts/inspect_oci_layers.py diagnose --archive "$proof/image.tar" \
+        --actual-build "$proof/build.json" --expected "$original" \
+        --platform "linux/$arch" --expected-manifest "$expected"
+}
+
 publish_index() {
     local source=$1 provenance=$2 proof=$3 work=$4
     local arch expected amd arm index_digest
@@ -206,6 +215,7 @@ case "$1" in
     verify) verify_release "$2" "$3" ;;
     protect) require_protection ;;
     prove) prove_platform "$2" "$3" "$4" "$5" ;;
+    diagnose) diagnose_platform "$2" "$3" "$4" "$5" ;;
     publish)
         test "${RECOVERY_OPERATION:-}" = recover-v012-publish
         publish_index "$2" "$3" "$4" "$5"

@@ -486,11 +486,14 @@ jobs:
         include:
           - arch: amd64
             runner: ubuntu-22.04
+            original-artifact: 15312300695
           - arch: arm64
             runner: ubuntu-22.04-arm
+            original-artifact: 15311676808
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     permissions:
+      actions: read
       contents: read
       packages: read
     steps:
@@ -514,6 +517,7 @@ jobs:
       - name: Install the registry client on the disposable runner
         run: sudo apt-get update && sudo apt-get install -y skopeo
       - name: Prove digest without registry writes
+        id: digest-proof
         shell: bash
         env:
           ARCH: ${{ matrix.arch }}
@@ -525,6 +529,39 @@ jobs:
           name: recovery-oci-${{ matrix.arch }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/proof
           if-no-files-found: error
+
+      - name: Download only the original attempt-2 diagnostic receipt
+        if: failure() && inputs.operation == 'recover-v012-proof' && steps.digest-proof.outcome == 'failure'
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46264621523
+          artifact-ids: ${{ matrix.original-artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/original-oci
+      - name: Compare the first divergent layer without exposing config or file values
+        id: compare-layers
+        if: failure() && inputs.operation == 'recover-v012-proof' && steps.digest-proof.outcome == 'failure'
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$RUNNER_TEMP/proof/image.tar" || ! -f "$RUNNER_TEMP/proof/build.json" ]]; then
+            echo "No complete OCI export to diagnose."
+            exit 0
+          fi
+          bash scripts/recover-v012-oci.sh diagnose "$RUNNER_TEMP/verified/provenance.json" \
+            "$ARCH" "$RUNNER_TEMP/proof" "$RUNNER_TEMP/original-oci" > "$RUNNER_TEMP/oci-diagnostic.json"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Retain only the bounded comparison
+        if: failure() && inputs.operation == 'recover-v012-proof' && steps.compare-layers.outputs.ready == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: recovery-diagnostic-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/oci-diagnostic.json
+          if-no-files-found: error
+          retention-days: 7
 
   recover-publish:
     name: Publish only the proven v0.1.2 OCI index after owner approval

@@ -123,6 +123,16 @@ class WorkflowSafetyTests(unittest.TestCase):
         self.assertIn("inputs.operation == 'recover-v012-publish'", publish)
         self.assertNotIn("contents: write", publish)
 
+    def test_failed_proof_only_uploads_the_bounded_diagnostic(self):
+        text = (ROOT / ".github/workflows/publish-release.yml").read_text()
+        proof = text.split("\n  recover-proof:", 1)[1].split("\n  recover-publish:", 1)[0]
+        diagnostic = proof.split("- name: Retain only the bounded comparison", 1)[1]
+        self.assertIn("failure() && inputs.operation == 'recover-v012-proof'", diagnostic)
+        self.assertIn("steps.compare-layers.outputs.ready == 'true'", diagnostic)
+        self.assertIn("path: ${{ runner.temp }}/oci-diagnostic.json", diagnostic)
+        self.assertNotIn("image.tar", diagnostic)
+        self.assertNotIn("continue-on-error", proof)
+
     @unittest.skipUnless(shutil.which("jq"), "jq is required by the publisher workflow")
     def test_draft_lookup_rejects_wrong_or_ambiguous_releases(self):
         text = (ROOT / ".github/workflows/publish-release.yml").read_text()
