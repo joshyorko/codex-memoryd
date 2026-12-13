@@ -65,7 +65,12 @@ including its tail. If one selected record still cannot fit, the
 command is not dispatched. A deterministic preview processes that one record,
 records the input limit, and advances only that source-kind cursor so later
 evidence remains eligible. Other provider failures do not advance the successful
-scheduled watermark. A recovered deterministic fallback also records a later
+scheduled watermark. A scheduled command's first scan has no prior cutoff;
+it does not inherit a manual apply watermark. Later scans use only the
+persisted scheduled cursor, including after a restart or failed provider call.
+This empty first cutoff does not authorize archived-source replay. Manual jobs
+retain their existing omitted-cutoff default and explicit replay behavior.
+A recovered deterministic fallback also records a later
 status-visible `ok_with_limits` receipt while retaining the provider budget
 rejection in audit history. Completed unbounded simulated-clock scans retain
 their rowid frontier even when the simulated clock does not advance. Scheduler

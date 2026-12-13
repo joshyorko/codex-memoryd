@@ -1954,10 +1954,10 @@ impl Service {
             req.since_explicit || (req.since.is_some() && adapter != DreamProviderAdapter::Command);
         let source_window_start = match req.since.as_ref() {
             Some(since) => Some(since.clone()),
-            None if !req.since_explicit => {
-                self.store
-                    .dream_watermark(profile.as_str(), &workspace, repo_id.as_deref())?
-            }
+            // A private scheduled invocation never inherits a manual cutoff.
+            None if !req.since_explicit && scheduler_deadline.is_none() => self
+                .store
+                .dream_watermark(profile.as_str(), &workspace, repo_id.as_deref())?,
             None => None,
         };
 
@@ -2813,15 +2813,11 @@ impl Service {
             && self.config.dream_provider.enabled
             && DreamProviderAdapter::parse(&self.config.dream_provider.adapter)
                 == Some(DreamProviderAdapter::Command);
-        let scan_start = if command_mode && scheduler_before.is_none() {
-            self.store
-                .dream_watermark(profile.as_str(), &workspace, None)?
-        } else {
-            scheduler_before.clone()
-        };
+        // The scheduler owns its own persisted cursor, including the initial
+        // empty cutoff. Manual applies must not skip unprocessed scheduled evidence.
         let scheduler_cursor = Some(dream::scheduler_cursor_for_run(
             &self.store,
-            scan_start.as_deref(),
+            scheduler_before.as_deref(),
             &now,
             simulated_now && !command_mode && watermark_before.is_none(),
         )?);
