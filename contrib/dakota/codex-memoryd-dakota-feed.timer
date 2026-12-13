@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Dakota local turns once per minute
+
+[Timer]
+OnStartupSec=30s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

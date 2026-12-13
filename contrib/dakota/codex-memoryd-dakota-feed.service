@@ -1,0 +1,12 @@
+[Unit]
+Description=Feed completed local Codex and T3 turns to Dakota MemoryD
+ConditionHost=dakota
+
+[Service]
+Type=oneshot
+UMask=0077
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+LimitCORE=0
+Nice=10
+ExecStart=/usr/bin/python3 -IB %h/.local/share/codex-memoryd/dakota-feed/feed.py apply
