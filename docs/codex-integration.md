@@ -101,6 +101,11 @@ local memories, then requires preview and policy-gated apply before durable reco
 change. MCP Dreamer tooling remains unfinished, and the loop is not yet fully
 productized.
 
+MCP configuration alone does not submit completed turns. A client must perform
+writeback. Retrying the same HTTP turn request can create another visible turn
+because `Service::turns` allocates a new ID. The [Dakota adapter](../contrib/dakota/README.md)
+shows a local, replay-safe Store integration for completed Codex and T3 turns.
+
 ## Recall (pre-turn)
 
 Request:
